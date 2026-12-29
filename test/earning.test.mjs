@@ -25,73 +25,73 @@ test('opportunity scoring is explainable and uses only supplied signals', () => 
   assert.match(bare.factors[1].note, /not supplied/);
 });
 
-test('policy: paid links, exchanges and PBNs are rejected, never scored up', () => {
-  const ctx = testEngine();
+test('policy: paid links, exchanges and PBNs are rejected, never scored up', async () => {
+  const ctx = await testEngine();
   for (const bad of [
     { ...oppInput, paid_link_offered: true },
     { ...oppInput, target_page_url: 'https://example.net/x', network_type: 'pbn' },
     { ...oppInput, target_page_url: 'https://example.com/x', link_exchange_required: true },
   ]) {
-    const row = ctx.opportunities.create(bad, { actor: 'op' });
+    const row = await ctx.opportunities.create(bad, { actor: 'op' });
     assert.equal(row.status, 'rejected');
     assert.match(row.rejection_reason, /refused by policy/);
   }
   assert.equal(policyViolation(oppInput), null);
 });
 
-test('opportunity lifecycle requires human approval before outreach state', () => {
-  const ctx = testEngine();
-  const opp = ctx.opportunities.create(oppInput, { actor: 'op' });
-  assert.throws(() => ctx.opportunities.transition(opp.id, 'in_outreach', { actor: 'op' }),
+test('opportunity lifecycle requires human approval before outreach state', async () => {
+  const ctx = await testEngine();
+  const opp = await ctx.opportunities.create(oppInput, { actor: 'op' });
+  await assert.rejects(() => ctx.opportunities.transition(opp.id, 'in_outreach', { actor: 'op' }),
     /illegal opportunity transition/);
-  ctx.opportunities.transition(opp.id, 'qualified', { actor: 'op' });
-  const approved = ctx.opportunities.transition(opp.id, 'approved', { actor: 'human-1' });
+  await ctx.opportunities.transition(opp.id, 'qualified', { actor: 'op' });
+  const approved = await ctx.opportunities.transition(opp.id, 'approved', { actor: 'human-1' });
   assert.equal(approved.approved_by, 'human-1');
   assert.ok(approved.approved_at);
 });
 
 test('outreach: drafting never sends; approval + adapter + flag all required', async () => {
-  const ctx = testEngine(); // no sender, sending disabled
-  const opp = ctx.opportunities.create(oppInput, { actor: 'op' });
-  ctx.opportunities.transition(opp.id, 'qualified', { actor: 'op' });
-  ctx.opportunities.transition(opp.id, 'approved', { actor: 'human-1' });
-  const campaign = ctx.outreach.createCampaign({ name: 'Test campaign' }, { actor: 'op' });
-  const template = ctx.outreach.createTemplate({
+  const ctx = await testEngine(); // no sender, sending disabled
+  const opp = await ctx.opportunities.create(oppInput, { actor: 'op' });
+  await ctx.opportunities.transition(opp.id, 'qualified', { actor: 'op' });
+  await ctx.opportunities.transition(opp.id, 'approved', { actor: 'human-1' });
+  const campaign = await ctx.outreach.createCampaign({ name: 'Test campaign' }, { actor: 'op' });
+  const template = await ctx.outreach.createTemplate({
     name: 'Resource suggestion (test)',
     subject: 'اقتراح إضافة مرجع إلى {{page}}',
     body: 'مرحباً {{name}}، أعددنا {{asset}} موثقاً بالمصادر.',
   }, { actor: 'op' });
-  const msg = ctx.outreach.draftMessage({
+  const msg = await ctx.outreach.draftMessage({
     campaignId: campaign.id, opportunityId: opp.id, templateId: template.id,
     variables: { page: 'صفحة الموارد', name: 'فريق التحرير', asset: 'تقرير إحصائي' },
   }, { actor: 'op' });
   assert.equal(msg.status, 'draft');
-  await assert.rejects(ctx.outreach.sendMessage(msg.id, { actor: 'op' }), /human-approved/);
-  ctx.outreach.submitForApproval(msg.id, { actor: 'op' });
-  ctx.outreach.approveMessage(msg.id, { actor: 'human-1' });
-  await assert.rejects(ctx.outreach.sendMessage(msg.id, { actor: 'op' }), /sending is disabled/);
-  assert.equal(ctx.outreach.byId(msg.id).status, 'approved'); // nothing sent
+  await assert.rejects(() => ctx.outreach.sendMessage(msg.id, { actor: 'op' }), /human-approved/);
+  await ctx.outreach.submitForApproval(msg.id, { actor: 'op' });
+  await ctx.outreach.approveMessage(msg.id, { actor: 'human-1' });
+  await assert.rejects(() => ctx.outreach.sendMessage(msg.id, { actor: 'op' }), /sending is disabled/);
+  assert.equal((await ctx.outreach.byId(msg.id)).status, 'approved'); // nothing sent
 });
 
 test('outreach: with fake sender + flag, approved message sends once', async () => {
   const sent = [];
-  const ctx = testEngine({
+  const ctx = await testEngine({
     config: { outreachSendingEnabled: true },
     sender: { send: async (m) => { sent.push(m); return { ref: 'test-ref-1' }; } },
   });
-  const opp = ctx.opportunities.create(oppInput, { actor: 'op' });
-  ctx.opportunities.transition(opp.id, 'qualified', { actor: 'op' });
-  ctx.opportunities.transition(opp.id, 'approved', { actor: 'human-1' });
-  const campaign = ctx.outreach.createCampaign({ name: 'Test 2' }, { actor: 'op' });
-  const msg = ctx.outreach.draftMessage({
+  const opp = await ctx.opportunities.create(oppInput, { actor: 'op' });
+  await ctx.opportunities.transition(opp.id, 'qualified', { actor: 'op' });
+  await ctx.opportunities.transition(opp.id, 'approved', { actor: 'human-1' });
+  const campaign = await ctx.outreach.createCampaign({ name: 'Test 2' }, { actor: 'op' });
+  const msg = await ctx.outreach.draftMessage({
     campaignId: campaign.id, opportunityId: opp.id,
     variables: { subject: 'Test subject', body: 'Test body' },
   }, { actor: 'op' });
-  ctx.outreach.approveMessage(msg.id, { actor: 'human-1' });
+  await ctx.outreach.approveMessage(msg.id, { actor: 'human-1' });
   const result = await ctx.outreach.sendMessage(msg.id, { actor: 'op' });
   assert.equal(result.status, 'sent');
   assert.equal(sent.length, 1);
-  assert.equal(ctx.opportunities.byId(opp.id).status, 'in_outreach');
+  assert.equal((await ctx.opportunities.byId(opp.id)).status, 'in_outreach');
 });
 
 test('template rendering refuses missing variables', () => {
@@ -101,10 +101,10 @@ test('template rendering refuses missing variables', () => {
 
 test('monitoring: live dofollow, then lost, with change detection', async () => {
   let body = '<html><body><a href="https://example.com/research/x/">مرجعنا</a></body></html>';
-  const ctx = testEngine({
+  const ctx = await testEngine({
     fetchImpl: async () => new Response(body, { status: 200, headers: { 'content-type': 'text/html' } }),
   });
-  const link = ctx.monitoring.register({
+  const link = await ctx.monitoring.register({
     source_url: 'https://example.org/resources', target_url: 'https://example.com/research/x/',
   }, { actor: 'op' });
   const first = await ctx.monitoring.check(link.id, { actor: 'op' });
@@ -115,8 +115,8 @@ test('monitoring: live dofollow, then lost, with change detection', async () => 
   const second = await ctx.monitoring.check(link.id, { actor: 'op' });
   assert.equal(second.backlink.status, 'lost');
   assert.ok(second.changes.some((c) => c.includes('live -> lost')));
-  assert.equal(ctx.monitoring.history(link.id).length, 2);
-  assert.equal(ctx.monitoring.summary().lost, 1);
+  assert.equal((await ctx.monitoring.history(link.id)).length, 2);
+  assert.equal((await ctx.monitoring.summary()).lost, 1);
 });
 
 test('monitoring: rel classification', () => {
@@ -128,26 +128,28 @@ test('monitoring: rel classification', () => {
   assert.equal(anchors[1].href, 'https://example.org/b');
 });
 
-test('multi-tenancy: rows, ids and references never cross tenants', () => {
-  const ctx = testEngine();
-  const other = ctx.platform.createTenant({ name: 'Other', slug: 'other' });
-  const otherCtx = ctx.platform.tenant(other.id);
-  const opp = ctx.opportunities.create(oppInput, { actor: 'op' });
-  assert.equal(otherCtx.opportunities.byId(opp.id), null);
-  assert.equal(otherCtx.opportunities.list().length, 0);
+test('multi-tenancy: rows, ids and references never cross tenants', async () => {
+  const ctx = await testEngine();
+  const other = await ctx.platform.createTenant({ name: 'Other', slug: 'other' });
+  const otherCtx = await ctx.platform.tenant(other.id);
+  const opp = await ctx.opportunities.create(oppInput, { actor: 'op' });
+  assert.equal(await otherCtx.opportunities.byId(opp.id), null);
+  assert.equal((await otherCtx.opportunities.list()).length, 0);
   // Same slug/URL allowed in another tenant (tenant-scoped uniqueness).
-  const opp2 = otherCtx.opportunities.create(oppInput, { actor: 'op' });
+  const opp2 = await otherCtx.opportunities.create(oppInput, { actor: 'op' });
   assert.notEqual(opp2.id, opp.id);
-  assert.throws(() => otherCtx.store.update('opportunities', opp.id, { status: 'won' }), /not found/i);
+  await assert.rejects(() => otherCtx.store.update('opportunities', opp.id, { status: 'won' }),
+    /not found/i);
 });
 
 test('BRIGHT AI client: disabled without config, key never in errors', async () => {
-  const ctx = testEngine();
+  const ctx = await testEngine();
   assert.equal(ctx.brightAi.isEnabled(), false);
   await assert.rejects(ctx.brightAi.health(), /not configured/);
 
   const calls = [];
-  const configured = testEngine({
+  const configured = await testEngine({
+    slug: 'brightai-tenant',
     config: { brightAiBaseUrl: 'https://brightai.example/api', brightAiApiKey: 'test-key-not-real' },
     fetchImpl: async (url, opts) => {
       calls.push({ url, auth: opts.headers.authorization, idem: opts.headers['idempotency-key'] });
@@ -165,36 +167,65 @@ test('BRIGHT AI client: disabled without config, key never in errors', async () 
   assert.ok(calls[1].idem, 'POST carries idempotency key');
 });
 
-test('API: operator auth, tenant header, opportunity + outreach flow', async () => {
-  const ctx = testEngine();
+test('API: actor auth, tenant header, opportunity + outreach flow', async () => {
+  const ctx = await testEngine();
   const router = createRouter(ctx.platform);
-  const tenantId = ctx.tenant.id;
-  const auth = { authorization: 'Bearer test-operator-token', 'x-tenant-id': tenantId };
   await assert.rejects(router.handle({ method: 'GET', path: '/api/opportunities', headers: {} }),
-    /authorization/);
+    /authorization|API key/);
+  // Platform admin token is not a tenant actor identity.
+  await assert.rejects(router.handle({
+    method: 'GET', path: '/api/opportunities', headers: ctx.auth.admin,
+  }), /API key|unauthorized/);
+  // A key for a different tenant cannot select another tenant via X-Tenant-Id.
+  await assert.rejects(router.handle({
+    method: 'GET', path: '/api/opportunities',
+    headers: { ...ctx.auth.operator, 'x-tenant-id': '00000000-0000-0000-0000-000000000000' },
+  }), /not authorized/);
+
   const created = await router.handle({
-    method: 'POST', path: '/api/opportunities', headers: auth, body: oppInput,
+    method: 'POST', path: '/api/opportunities', headers: ctx.auth.operator, body: oppInput,
   });
   assert.equal(created.status, 201);
-  const list = await router.handle({ method: 'GET', path: '/api/opportunities', headers: auth });
+  const list = await router.handle({
+    method: 'GET', path: '/api/opportunities', headers: ctx.auth.operator,
+  });
   assert.equal(list.json.length, 1);
-  const health = await router.handle({ method: 'GET', path: '/api/research/health', headers: auth });
+  const qualified = await router.handle({
+    method: 'POST', path: `/api/opportunities/${created.json.id}/transition`,
+    headers: ctx.auth.operator, body: { to: 'qualified' },
+  });
+  assert.equal(qualified.json.status, 'qualified');
+  // Operator cannot approve; reviewer can.
+  await assert.rejects(() => router.handle({
+    method: 'POST', path: `/api/opportunities/${created.json.id}/transition`,
+    headers: ctx.auth.operator, body: { to: 'approved' },
+  }), /not permitted/);
+  const approved = await router.handle({
+    method: 'POST', path: `/api/opportunities/${created.json.id}/transition`,
+    headers: ctx.auth.reviewer, body: { to: 'approved' },
+  });
+  assert.equal(approved.json.status, 'approved');
+  assert.equal(approved.json.approved_by, 'reviewer-1');
+
+  const health = await router.handle({
+    method: 'GET', path: '/api/research/health', headers: ctx.auth.operator,
+  });
   assert.equal(health.json.bright_ai_integration_enabled, false);
   assert.equal(health.json.outreach_sending_configured, false);
 });
 
 test('jobs: enqueue is idempotent and drain runs handlers', async () => {
-  const ctx = testEngine({
+  const ctx = await testEngine({
     fetchImpl: fakeFetch({ '*': { body: '<a href="https://example.com/x/">x</a>' } }),
   });
-  const link = ctx.monitoring.register({
+  const link = await ctx.monitoring.register({
     source_url: 'https://example.org/r', target_url: 'https://example.com/x/',
   }, { actor: 'op' });
-  const a = ctx.jobs.enqueue('backlink_check', { backlink_id: link.id }, { idempotencyKey: 'check-1' });
-  const b = ctx.jobs.enqueue('backlink_check', { backlink_id: link.id }, { idempotencyKey: 'check-1' });
+  const a = await ctx.jobs.enqueue('backlink_check', { backlink_id: link.id }, { idempotencyKey: 'check-1' });
+  const b = await ctx.jobs.enqueue('backlink_check', { backlink_id: link.id }, { idempotencyKey: 'check-1' });
   assert.equal(a.job.id, b.job.id);
   assert.equal(b.deduplicated, true);
   const results = await ctx.jobs.drain(ctx.jobHandlers);
   assert.equal(results.length, 1);
-  assert.equal(ctx.monitoring.byId(link.id).status, 'live');
+  assert.equal((await ctx.monitoring.byId(link.id)).status, 'live');
 });

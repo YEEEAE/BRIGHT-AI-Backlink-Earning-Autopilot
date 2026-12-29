@@ -27,7 +27,16 @@ export function loadConfig(env = process.env) {
     // Outreach sending: requires an injected sender adapter AND this flag AND
     // per-message human approval. No adapter ships enabled.
     outreachSendingEnabled: env.AUTOPILOT_OUTREACH_SENDING_ENABLED === 'true',
+    // Platform-admin token: only guards tenant/actor/key provisioning routes.
+    // Tenant resources require a tenant-bound actor API key (RBAC).
     operatorToken: env.AUTOPILOT_OPERATOR_TOKEN || null,
+    // PostgreSQL (application role: non-owner, NOBYPASSRLS, RLS enforced).
+    // When unset the in-memory test adapter is used (not durable).
+    databaseUrl: env.AUTOPILOT_DATABASE_URL || null,
+    dbPoolMax: Number(env.AUTOPILOT_DB_POOL_MAX || 10),
+    dbIdleTimeoutMs: Number(env.AUTOPILOT_DB_IDLE_TIMEOUT_MS || 30000),
+    dbConnectionTimeoutMs: Number(env.AUTOPILOT_DB_CONNECTION_TIMEOUT_MS || 5000),
+    dbStatementTimeoutMs: Number(env.AUTOPILOT_DB_STATEMENT_TIMEOUT_MS || 15000),
     fetchTimeoutMs: Number(env.AUTOPILOT_FETCH_TIMEOUT_MS || 10000),
     fetchMaxBytes: Number(env.AUTOPILOT_FETCH_MAX_BYTES || 2 * 1024 * 1024),
     fetchMaxRedirects: 5,

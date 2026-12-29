@@ -149,8 +149,14 @@ export function createFetcher({
   config,
   fetchImpl = null,
   requestImpl = null,
+  allowTestFetchAdapter = false,
   resolveHost = async (host) => (await lookup(host, { all: true, verbatim: true })).map((r) => r.address),
 } = {}) {
+  if (fetchImpl && !requestImpl && !allowTestFetchAdapter) {
+    // adaptFetch cannot pin the validated DNS answer to the socket or verify
+    // the connected remote address; it is a test-only transport.
+    throw err.forbidden('fetchImpl transport is test-only; production must use the hardened node:https path');
+  }
   const transport = requestImpl
     ? (url, options) => requestImpl(url, options)
     : fetchImpl

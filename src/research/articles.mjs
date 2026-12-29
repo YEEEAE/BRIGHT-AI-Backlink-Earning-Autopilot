@@ -60,39 +60,39 @@ function renderArticle({ topic, statistics, sourcesById, productLinks, siteOrigi
 }
 
 export function createArticleService({ repos, config }) {
-  function approvedStatistics(topicId) {
-    return repos.statistics.byTopic(topicId)
+  async function approvedStatistics(topicId) {
+    return (await repos.statistics.byTopic(topicId))
       .filter((s) => s.verification_status === 'APPROVED_FOR_PUBLICATION');
   }
 
-  function generateArticle(topicId, { actor, slug = null }) {
-    const topic = repos.topics.byId(topicId);
+  async function generateArticle(topicId, { actor, slug = null }) {
+    const topic = await repos.topics.byId(topicId);
     if (!topic) throw err.notFound('topic');
-    const statistics = approvedStatistics(topicId);
+    const statistics = await approvedStatistics(topicId);
     if (!statistics.length) {
       throw err.conflict('no APPROVED_FOR_PUBLICATION statistics for this topic; article not generated');
     }
     const articleSlug = slug || `${topic.slug}-statistics`;
-    const sourcesById = new Map(repos.sources.list().map((s) => [s.id, s]));
+    const sourcesById = new Map((await repos.sources.list()).map((s) => [s.id, s]));
     const productLinks = productLinksFor(topic, statistics, config.internalLinks || []);
     const content = renderArticle({
       topic, statistics, sourcesById, productLinks, siteOrigin: config.siteOrigin, brandName: config.brandName,
     });
 
-    const existing = repos.articles.bySlug(articleSlug, topic.language);
+    const existing = await repos.articles.bySlug(articleSlug, topic.language);
     let article;
     if (existing) {
       // Refresh path: new version, same slug + canonical (spec §11).
-      repos.articles.addRevision(existing, 'regenerated from approved statistics', actor);
-      article = repos.articles.update(existing.id, {
+      await repos.articles.addRevision(existing, 'regenerated from approved statistics', actor);
+      article = await repos.articles.update(existing.id, {
         content_html: content,
         article_version: existing.article_version + 1,
         publication_status: existing.publication_status === 'published' ? 'in_review' : existing.publication_status,
         last_reviewed_at: new Date().toISOString(),
       });
-      repos.articles.unlinkAll(article.id);
+      await repos.articles.unlinkAll(article.id);
     } else {
-      article = repos.articles.create({
+      article = await repos.articles.create({
         topic_id: topicId,
         title: `${topic.title}: إحصائيات موثقة بالمصادر`,
         slug: articleSlug,
@@ -102,34 +102,36 @@ export function createArticleService({ repos, config }) {
         canonical_url: articleCanonical(config.siteOrigin, articleSlug),
       });
     }
-    statistics.forEach((s, i) => repos.articles.linkStatistic(article.id, s.id, i + 1));
+    for (let i = 0; i < statistics.length; i += 1) {
+      await repos.articles.linkStatistic(article.id, statistics[i].id, i + 1);
+    }
     const seo = buildSeo({ siteOrigin: config.siteOrigin, brandName: config.brandName, article, topic, statistics });
-    article = repos.articles.update(article.id, { seo });
-    repos.log('article', article.id, 'generate', actor, 'ok',
+    article = await repos.articles.update(article.id, { seo });
+    await repos.log('article', article.id, 'generate', actor, 'ok',
       { version: article.article_version, statistics: statistics.length });
     return article;
   }
 
-  function publishArticle(articleId, { actor }) {
-    const article = repos.articles.byId(articleId);
+  async function publishArticle(articleId, { actor }) {
+    const article = await repos.articles.byId(articleId);
     if (!article) throw err.notFound('article');
     // Re-check at publish time: every cited statistic must still be approved.
-    const links = repos.articles.statisticsOf(articleId);
+    const links = await repos.articles.statisticsOf(articleId);
     if (!links.length) throw err.conflict('article cites no statistics');
     for (const link of links) {
-      const s = repos.statistics.byId(link.statistic_id);
+      const s = await repos.statistics.byId(link.statistic_id);
       if (!s || s.verification_status !== 'APPROVED_FOR_PUBLICATION') {
         throw err.conflict(`statistic ${link.statistic_id} is not approved; publish refused`);
       }
     }
     const now = new Date();
-    const published = repos.articles.update(articleId, {
+    const published = await repos.articles.update(articleId, {
       publication_status: 'published',
       published_at: article.published_at || now.toISOString(),
       last_reviewed_at: now.toISOString(),
       next_review_at: new Date(now.getTime() + 30 * 24 * 3600 * 1000).toISOString(),
     });
-    repos.log('article', articleId, 'publish', actor, 'ok', { canonical: published.canonical_url });
+    await repos.log('article', articleId, 'publish', actor, 'ok', { canonical: published.canonical_url });
     return published;
   }
 

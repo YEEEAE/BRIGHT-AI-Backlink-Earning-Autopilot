@@ -231,10 +231,10 @@ test('5. allowlist semantics: null=public, empty Set=deny all, non-empty=literal
   // End-to-end: a registry whose entries are all disabled yields an empty
   // allowlist, which must deny fetching instead of allowing every domain.
   const disconnect = makeRequestImpl(() => makeResponse());
-  const engine = testEngine({ requestImpl: disconnect });
-  const { topic, source } = seedTopicAndSource(engine);
-  const enabled = engine.repos.registry.list()[0];
-  engine.store.update('research_source_registry', enabled.id, { enabled: false });
+  const engine = await testEngine({ requestImpl: disconnect });
+  const { topic, source } = await seedTopicAndSource(engine);
+  const enabled = (await engine.repos.registry.list())[0];
+  await engine.store.update('research_source_registry', enabled.id, { enabled: false });
   await assert.rejects(
     engine.discovery.ingestSource(source.id, { topicId: topic.id, actor: 't' }),
     /allowlist/);
@@ -481,7 +481,7 @@ test('15. monitoring rejects internal destinations and still allows public publi
     }
     throw new Error(`unexpected fetch ${url.href}`);
   });
-  const ctx = testEngine({
+  const ctx = await testEngine({
     requestImpl: transport,
     resolveHost: async (host) => (host === 'internal.example' ? ['10.0.0.5'] : ['93.184.216.34']),
   });
@@ -494,13 +494,13 @@ test('15. monitoring rejects internal destinations and still allows public publi
     'https://metadata.google.internal/',
     'https://intranet.local/',
   ]) {
-    assert.throws(() => ctx.monitoring.register({
+    await assert.rejects(() => ctx.monitoring.register({
       source_url: source, target_url: 'https://example.com/research/x/',
     }, { actor: 'op' }), /blocked|private|invalid/, source);
   }
 
   // No fixed allowlist: any public publisher remains monitorable.
-  const link = ctx.monitoring.register({
+  const link = await ctx.monitoring.register({
     source_url: 'https://publisher.example/post',
     target_url: 'https://example.com/research/x/',
   }, { actor: 'op' });
@@ -508,16 +508,16 @@ test('15. monitoring rejects internal destinations and still allows public publi
   assert.equal(checked.backlink.status, 'live');
 
   // DNS rebinding to a private target is refused at check time.
-  const internal = ctx.monitoring.register({
+  const internal = await ctx.monitoring.register({
     source_url: 'https://internal.example/post',
     target_url: 'https://example.com/research/x/',
   }, { actor: 'op' });
-  await assert.rejects(ctx.monitoring.check(internal.id, { actor: 'op' }), /private address/);
+  await assert.rejects(() => ctx.monitoring.check(internal.id, { actor: 'op' }), /private address/);
 
   // Redirect to cloud metadata is refused.
-  const redirected = ctx.monitoring.register({
+  const redirected = await ctx.monitoring.register({
     source_url: 'https://redirector.example/post',
     target_url: 'https://example.com/research/x/',
   }, { actor: 'op' });
-  await assert.rejects(ctx.monitoring.check(redirected.id, { actor: 'op' }), /private|blocked/);
+  await assert.rejects(() => ctx.monitoring.check(redirected.id, { actor: 'op' }), /private|blocked/);
 });

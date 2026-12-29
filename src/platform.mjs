@@ -1,12 +1,20 @@
 // Composition root. Multi-tenant by construction: every service instance is
-// bound to one tenant via a scoped store; cross-tenant access is refused in
-// the store layer. Inject fetch/provider/sender for tests. Defaults are
-// production-shaped but fail-closed (extraction, outreach sending and the
-// BRIGHT AI integration all require explicit configuration).
+// bound to one tenant via a scoped async store; cross-tenant access is refused
+// at the store/RLS layer. Storage is PostgreSQL when AUTOPILOT_DATABASE_URL is
+// configured; otherwise the in-memory test adapter is used (never durable).
+// Inject fetch/provider/sender for tests. Defaults are production-shaped but
+// fail-closed (extraction, outreach sending and the BRIGHT AI integration all
+// require explicit configuration).
 import { loadConfig } from './core/config.mjs';
-import { Store, scopedStore } from './core/store.mjs';
+import { scopedStore } from './core/store.mjs';
+import { createMemoryAdapter } from './core/db/memory-adapter.mjs';
+import { createPostgresAdapter } from './core/db/postgres-adapter.mjs';
+import { createOutboxService } from './core/outbox.mjs';
 import { err } from './core/errors.mjs';
 import { isSlug } from './core/schema.mjs';
+import {
+  generateApiKey, hashApiKey, validateActorInput,
+} from './core/rbac.mjs';
 import { createRepositories } from './research/repositories.mjs';
 import { createFetcher } from './research/fetcher.mjs';
 import { createDiscoveryService } from './research/discovery.mjs';
@@ -20,27 +28,48 @@ import { createOutreachService } from './modules/outreach.mjs';
 import { createMonitoringService } from './modules/monitoring.mjs';
 import { createBrightAiClient } from './modules/brightai-client.mjs';
 
-export function createPlatform({
-  config = loadConfig(), fetchImpl, requestImpl, resolveHost, provider, sender, store = new Store(),
-} = {}) {
-  const fetcher = createFetcher({ config, fetchImpl, requestImpl, resolveHost });
-  const brightAi = createBrightAiClient({ config, fetchImpl });
-
-  function createTenant({ name, slug }) {
-    if (!name?.trim()) throw err.validation('tenant name is required');
-    if (!isSlug(slug || '')) throw err.validation('tenant slug must be lowercase kebab-case');
-    return store.insert('tenants', { name: name.trim(), slug, status: 'active' });
+function defaultAdapter(config, now) {
+  if (config.databaseUrl) {
+    return createPostgresAdapter({
+      connectionString: config.databaseUrl,
+      now,
+      poolConfig: {
+        max: config.dbPoolMax,
+        idleTimeoutMillis: config.dbIdleTimeoutMs,
+        connectionTimeoutMillis: config.dbConnectionTimeoutMs,
+        statementTimeoutMs: config.dbStatementTimeoutMs,
+      },
+    });
   }
+  return createMemoryAdapter({ now });
+}
 
-  function tenant(tenantId) {
-    const row = store.get('tenants', tenantId);
-    if (!row) throw err.notFound('tenant');
-    const scoped = scopedStore(store, tenantId);
+export function createPlatform({
+  config = loadConfig(), fetchImpl, requestImpl, resolveHost, provider, sender,
+  allowTestFetchAdapter = false,
+  adapter = null, now = () => new Date(),
+} = {}) {
+  const fetcher = createFetcher({
+    config, fetchImpl, requestImpl, resolveHost, allowTestFetchAdapter,
+  });
+  const brightAi = createBrightAiClient({ config, fetchImpl });
+  const db = adapter || defaultAdapter(config, now);
+
+  const platform = {
+    config, fetcher, brightAi,
+    adapter: db,
+    storageKind: db.kind,
+    createTenant, listTenants, tenant, createActor, listActors,
+    issueApiKey, revokeApiKey, authenticateApiKey, close,
+  };
+
+  function buildTenantContext(tenantId, tenantRow, scoped) {
     const audit = (entityType, entityId, action, actor, result, details = {}) =>
       scoped.insert('audit_logs', {
         entity_type: entityType, entity_id: String(entityId), action, actor, result, details,
       });
     const repos = createRepositories(scoped);
+    const outbox = createOutboxService({ store: scoped, now });
     const discovery = createDiscoveryService({ repos, fetcher });
     const extraction = createExtractionService({
       repos, config, provider: provider ?? createAiProvider({ config, fetchImpl }),
@@ -65,39 +94,123 @@ export function createPlatform({
       backlink_check: async (p) => monitoring.check(p.backlink_id, { actor: p.actor || 'job' }),
     };
 
-    function health() {
-      const stats = repos.statistics.list();
-      const count = (s) => stats.filter((x) => x.verification_status === s).length;
+    async function health() {
+      const statGroups = await scoped.countGroups('research_statistics', { columns: ['verification_status'] });
+      const statCount = (s) => statGroups
+        .filter((g) => g.verification_status === s)
+        .reduce((sum, g) => sum + g.count, 0);
+      const oppGroups = await scoped.countGroups('opportunities', { columns: ['status'] });
+      const oppCount = (s) => oppGroups
+        .filter((g) => g.status === s)
+        .reduce((sum, g) => sum + g.count, 0);
       return {
         status: 'ok', tenant_id: tenantId,
+        storage_adapter: db.kind,
         extraction_enabled: extraction.isEnabled(),
         outreach_sending_configured: outreach.sendingConfigured(),
         bright_ai_integration_enabled: brightAi.isEnabled(),
-        sources: repos.sources.list().length,
+        sources: await scoped.count('research_sources'),
         statistics: {
-          approved: count('APPROVED_FOR_PUBLICATION'), verified: count('VERIFIED'),
-          needs_human_review: count('NEEDS_HUMAN_REVIEW'), rejected: count('REJECTED'),
+          approved: statCount('APPROVED_FOR_PUBLICATION'), verified: statCount('VERIFIED'),
+          needs_human_review: statCount('NEEDS_HUMAN_REVIEW'), rejected: statCount('REJECTED'),
         },
-        articles_published: repos.articles.list()
-          .filter((a) => a.publication_status === 'published').length,
+        articles_published: await scoped.count('research_articles', {
+          where: [['publication_status', 'eq', 'published']],
+        }),
         opportunities: {
-          total: opportunities.list().length,
-          approved: opportunities.list({ status: 'approved' }).length,
-          won: opportunities.list({ status: 'won' }).length,
+          total: oppGroups.reduce((sum, g) => sum + g.count, 0),
+          approved: oppCount('approved'),
+          won: oppCount('won'),
         },
-        backlinks: monitoring.summary(),
+        backlinks: await monitoring.summary(),
       };
     }
 
+    const ctx = {
+      tenant: tenantRow, store: scoped, repos, discovery, extraction, verification,
+      articles, jobs, refresh, opportunities, outreach, monitoring, outbox,
+      jobHandlers, health, audit, fetcher, brightAi, platform,
+      async transaction(fn) {
+        return scoped.transaction(async (txScoped) => {
+          const txCtx = buildTenantContext(tenantId, tenantRow, txScoped);
+          return fn(txCtx);
+        });
+      },
+    };
+    return ctx;
+  }
+
+  async function createTenant({ name, slug }) {
+    if (!name?.trim()) throw err.validation('tenant name is required');
+    if (!isSlug(slug || '')) throw err.validation('tenant slug must be lowercase kebab-case');
+    return db.insert('tenants', { name: name.trim(), slug, status: 'active' });
+  }
+
+  async function listTenants() {
+    return db.select('tenants', { orderBy: [['created_at', 'asc']] });
+  }
+
+  async function tenant(tenantId) {
+    const row = await db.get('tenants', tenantId);
+    if (!row) throw err.notFound('tenant');
+    return buildTenantContext(tenantId, row, scopedStore(db, tenantId));
+  }
+
+  // ---- RBAC provisioning (platform-admin guarded at the API layer) ----
+  async function createActor(tenantId, { name, role }) {
+    const tenantRow = await db.get('tenants', tenantId);
+    if (!tenantRow) throw err.notFound('tenant');
+    const clean = validateActorInput({ name, role });
+    return scopedStore(db, tenantId).insert('tenant_actors', {
+      name: clean.name, role: clean.role, status: 'active',
+    });
+  }
+
+  async function listActors(tenantId) {
+    const tenantRow = await db.get('tenants', tenantId);
+    if (!tenantRow) throw err.notFound('tenant');
+    return scopedStore(db, tenantId).select('tenant_actors', { orderBy: [['created_at', 'asc']] });
+  }
+
+  async function issueApiKey(tenantId, actorId, { label = '' } = {}) {
+    const scoped = scopedStore(db, tenantId);
+    const actor = await scoped.get('tenant_actors', actorId);
+    if (!actor) throw err.notFound('actor');
+    const { key, hash, hint } = generateApiKey();
+    const row = await scoped.insert('actor_api_keys', {
+      actor_id: actorId, label: String(label ?? '').slice(0, 200),
+      key_hash: hash, key_hint: hint, status: 'active',
+      revoked_at: null, last_used_at: null,
+    });
+    // Raw key is returned once and never stored or logged.
     return {
-      tenant: row, store: scoped, repos, discovery, extraction, verification,
-      articles, jobs, refresh, opportunities, outreach, monitoring,
-      jobHandlers, health, audit, fetcher, brightAi, platform: null,
+      key, key_id: row.id, actor_id: actorId, tenant_id: tenantId,
+      key_hint: hint, label: row.label,
     };
   }
 
-  return {
-    config, store, fetcher, brightAi, createTenant, tenant,
-    listTenants: () => store.all('tenants'),
-  };
+  async function revokeApiKey(tenantId, actorId, keyId) {
+    const scoped = scopedStore(db, tenantId);
+    const key = await scoped.get('actor_api_keys', keyId);
+    if (!key || key.actor_id !== actorId) throw err.notFound('api key');
+    return scoped.update('actor_api_keys', keyId, {
+      status: 'revoked', revoked_at: new Date().toISOString(),
+    });
+  }
+
+  async function authenticateApiKey(rawKey) {
+    if (!rawKey || typeof rawKey !== 'string') return null;
+    const row = await db.authenticateApiKey(hashApiKey(rawKey));
+    if (!row) return null;
+    if (row.key_status !== 'active' || row.actor_status !== 'active') return null;
+    return {
+      actor_id: row.actor_id, tenant_id: row.tenant_id,
+      actor_name: row.actor_name, role: row.role,
+      key_id: row.key_id, key_hint: row.key_hint,
+    };
+  }
+
+  async function close() { await db.close(); }
+
+  return platform;
 }

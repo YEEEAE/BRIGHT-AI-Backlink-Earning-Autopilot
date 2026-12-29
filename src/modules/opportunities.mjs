@@ -62,14 +62,14 @@ export function policyViolation(input) {
 }
 
 export function createOpportunityService({ store, audit }) {
-  function create(input, { actor }) {
+  async function create(input, { actor }) {
     if (!OPPORTUNITY_TYPES.includes(input?.type)) {
       throw err.validation(`type must be one of ${OPPORTUNITY_TYPES.join(', ')}`);
     }
     const target = httpsUrl(String(input.target_page_url || ''), 'target_page_url');
     const violation = policyViolation(input);
     const { score, grade, factors } = scoreOpportunity(input);
-    const row = store.insert('opportunities', {
+    const row = await store.insert('opportunities', {
       type: input.type,
       domain: target.hostname.toLowerCase(),
       target_page_url: target.href,
@@ -90,13 +90,13 @@ export function createOpportunityService({ store, audit }) {
       rejection_reason: violation,
       approved_by: null, approved_at: null,
     });
-    audit('opportunity', row.id, violation ? 'policy_reject' : 'create', actor,
+    await audit('opportunity', row.id, violation ? 'policy_reject' : 'create', actor,
       violation ? 'rejected' : 'ok', { score, grade, violation });
     return row;
   }
 
-  function transition(id, to, { actor }) {
-    const row = store.get('opportunities', id);
+  async function transition(id, to, { actor }) {
+    const row = await store.get('opportunities', id);
     if (!row) throw err.notFound('opportunity');
     if (!(TRANSITIONS[row.status] || []).includes(to)) {
       throw err.conflict(`illegal opportunity transition ${row.status} -> ${to}`);
@@ -106,17 +106,22 @@ export function createOpportunityService({ store, audit }) {
       patch.approved_by = actor; patch.approved_at = new Date().toISOString();
     }
     if (to === 'rejected') patch.rejection_reason = row.rejection_reason || 'rejected by operator';
-    const updated = store.update('opportunities', id, patch);
-    audit('opportunity', id, `transition_${to}`, actor, 'ok', { from: row.status });
+    const updated = await store.update('opportunities', id, patch);
+    await audit('opportunity', id, `transition_${to}`, actor, 'ok', { from: row.status });
     return updated;
   }
 
   return {
     create, transition,
     byId: (id) => store.get('opportunities', id),
-    list: ({ status = null, type = null, minScore = null } = {}) => store.all('opportunities')
-      .filter((o) => (!status || o.status === status) && (!type || o.type === type)
-        && (minScore === null || o.score >= minScore))
-      .sort((a, b) => b.score - a.score),
+    list: ({ status = null, type = null, minScore = null } = {}) => {
+      const where = [];
+      if (status) where.push(['status', 'eq', status]);
+      if (type) where.push(['type', 'eq', type]);
+      if (minScore !== null && minScore !== undefined) where.push(['score', 'gte', minScore]);
+      return store.select('opportunities', {
+        where, orderBy: [['score', 'desc'], ['created_at', 'desc']],
+      });
+    },
   };
 }

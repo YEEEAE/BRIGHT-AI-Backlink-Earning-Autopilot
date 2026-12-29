@@ -42,13 +42,13 @@ function sameTarget(href, targetUrl) {
 }
 
 export function createMonitoringService({ store, fetcher, audit }) {
-  function register(input, { actor }) {
+  async function register(input, { actor }) {
     const source = httpsUrl(String(input?.source_url || ''), 'source_url');
     // Reject localhost/private/reserved literal destinations at registration;
     // DNS answers are re-validated and pinned on every actual fetch.
     assertSafeUrl(source.href, { allowedDomains: null });
     const target = httpsUrl(String(input?.target_url || ''), 'target_url');
-    const row = store.insert('backlinks', {
+    const row = await store.insert('backlinks', {
       opportunity_id: input.opportunity_id || null,
       source_url: source.href, target_url: target.href,
       source_domain: source.hostname.toLowerCase(),
@@ -56,12 +56,12 @@ export function createMonitoringService({ store, fetcher, audit }) {
       status: 'unchecked', rel_type: null, anchor_text: null,
       first_seen_at: null, last_checked_at: null, lost_at: null,
     });
-    audit('backlink', row.id, 'register', actor, 'ok', { source_domain: row.source_domain });
+    await audit('backlink', row.id, 'register', actor, 'ok', { source_domain: row.source_domain });
     return row;
   }
 
   async function check(id, { actor }) {
-    const link = store.get('backlinks', id);
+    const link = await store.get('backlinks', id);
     if (!link) throw err.notFound('backlink');
     // Monitoring policy: any public publisher host is allowed (null allowlist),
     // while private/loopback/link-local/metadata destinations stay blocked.
@@ -77,8 +77,10 @@ export function createMonitoringService({ store, fetcher, audit }) {
         ? { status: 'live', rel_type: classifyRel(match.rel), anchor_text: match.anchor_text, http_status: fetched.status }
         : { status: 'lost', rel_type: null, anchor_text: null, http_status: fetched.status };
     }
-    const previous = store.find('backlink_checks', (c) => c.backlink_id === id)
-      .sort((a, b) => a.created_at.localeCompare(b.created_at)).at(-1);
+    const previous = (await store.select('backlink_checks', {
+      where: [['backlink_id', 'eq', id]],
+      orderBy: [['created_at', 'desc']], limit: 1,
+    }))[0];
     const changes = [];
     if (previous) {
       if (previous.status !== result.status) changes.push(`status ${previous.status} -> ${result.status}`);
@@ -89,34 +91,42 @@ export function createMonitoringService({ store, fetcher, audit }) {
         changes.push('anchor text changed');
       }
     }
-    const checkRow = store.insert('backlink_checks', {
+    const checkRow = await store.insert('backlink_checks', {
       backlink_id: id, ...result, changes, checked_by: actor,
     });
-    const updated = store.update('backlinks', id, {
+    const updated = await store.update('backlinks', id, {
       status: result.status, rel_type: result.rel_type, anchor_text: result.anchor_text,
       last_checked_at: now,
       first_seen_at: link.first_seen_at || (result.status === 'live' ? now : null),
       lost_at: result.status === 'lost' ? (link.lost_at || now) : null,
     });
-    audit('backlink', id, 'check', actor, result.status, { changes });
+    await audit('backlink', id, 'check', actor, result.status, { changes });
     return { backlink: updated, check: checkRow, changes };
   }
 
   return {
     register, check,
     byId: (id) => store.get('backlinks', id),
-    list: ({ status = null } = {}) => store.all('backlinks')
-      .filter((b) => !status || b.status === status),
-    history: (id) => store.find('backlink_checks', (c) => c.backlink_id === id)
-      .sort((a, b) => a.created_at.localeCompare(b.created_at)),
-    summary() {
-      const all = store.all('backlinks');
-      const count = (s) => all.filter((b) => b.status === s).length;
+    list: ({ status = null } = {}) => store.select('backlinks', {
+      where: status ? [['status', 'eq', status]] : [],
+      orderBy: [['created_at', 'asc']],
+    }),
+    history: (id) => store.select('backlink_checks', {
+      where: [['backlink_id', 'eq', id]], orderBy: [['created_at', 'asc']],
+    }),
+    async summary() {
+      const groups = await store.countGroups('backlinks', { columns: ['status', 'rel_type'] });
+      const total = groups.reduce((sum, g) => sum + g.count, 0);
+      const byStatus = (s) => groups.filter((g) => g.status === s).reduce((sum, g) => sum + g.count, 0);
+      const byRel = (r) => groups.filter((g) => g.rel_type === r).reduce((sum, g) => sum + g.count, 0);
       return {
-        total: all.length, live: count('live'), lost: count('lost'),
-        source_unavailable: count('source_unavailable'), unchecked: count('unchecked'),
-        dofollow: all.filter((b) => b.rel_type === 'dofollow').length,
-        nofollow: all.filter((b) => b.rel_type === 'nofollow').length,
+        total,
+        live: byStatus('live'),
+        lost: byStatus('lost'),
+        source_unavailable: byStatus('source_unavailable'),
+        unchecked: byStatus('unchecked'),
+        dofollow: byRel('dofollow'),
+        nofollow: byRel('nofollow'),
       };
     },
   };

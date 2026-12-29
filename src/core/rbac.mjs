@@ -1,0 +1,68 @@
+// RBAC (P04-04): tenant-bound actor roles and permission matrix. API keys are
+// random high-entropy secrets; only their SHA-256 hash is stored, and the key
+// itself is returned once at issuance and never logged or persisted.
+import { createHash, randomBytes } from 'node:crypto';
+import { err } from './errors.mjs';
+
+export const ROLES = ['operator', 'reviewer'];
+
+const OPERATOR = [
+  'tenant:read',
+  'research:read', 'research:write', 'research:ingest', 'research:verify',
+  'research:generate_article',
+  'evidence:read', 'evidence:create',
+  'opportunity:read', 'opportunity:create', 'opportunity:update',
+  'outreach:read', 'outreach:write', 'outreach:draft', 'outreach:submit',
+  'outreach:send', 'outreach:update',
+  'backlink:read', 'backlink:register', 'backlink:check',
+  'jobs:read', 'jobs:manage',
+  'outbox:read', 'outbox:enqueue',
+];
+
+const REVIEWER = [
+  'tenant:read',
+  'research:read', 'research:approve_statistic', 'research:reject_statistic',
+  'article:approve_publication',
+  'evidence:read', 'evidence:review',
+  'opportunity:read', 'opportunity:approve', 'opportunity:reject',
+  'outreach:read', 'outreach:approve', 'outreach:reject',
+  'backlink:read', 'jobs:read', 'outbox:read',
+];
+
+export const ROLE_PERMISSIONS = Object.freeze({
+  operator: Object.freeze([...new Set(OPERATOR)]),
+  reviewer: Object.freeze([...new Set(REVIEWER)]),
+});
+
+export function permissionsForRole(role) {
+  const list = ROLE_PERMISSIONS[role];
+  if (!list) throw err.validation(`unknown role ${role}`);
+  return new Set(list);
+}
+
+export function can(role, permission) {
+  return Boolean(ROLE_PERMISSIONS[role]?.includes(permission));
+}
+
+export function assertCan(role, permission) {
+  if (!can(role, permission)) {
+    throw err.forbidden(`role ${role} is not permitted to ${permission}`);
+  }
+}
+
+export function hashApiKey(rawKey) {
+  return createHash('sha256').update(String(rawKey), 'utf8').digest('hex');
+}
+
+export function generateApiKey() {
+  const key = `apk_${randomBytes(32).toString('base64url')}`;
+  return { key, hash: hashApiKey(key), hint: key.slice(0, 10) };
+}
+
+export function validateActorInput(input) {
+  const name = typeof input?.name === 'string' ? input.name.trim() : '';
+  if (!name) throw err.validation('actor name is required');
+  if (name.length > 200) throw err.validation('actor name exceeds 200 chars');
+  if (!ROLES.includes(input?.role)) throw err.validation(`role must be one of ${ROLES.join(', ')}`);
+  return { name, role: input.role };
+}

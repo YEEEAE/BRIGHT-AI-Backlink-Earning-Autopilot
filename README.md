@@ -17,41 +17,72 @@ dependency on BRIGHT AI internal paths or code: integration with BRIGHT AI
 | **Outreach Management** | Campaigns, templates with strict variable rendering, drafts, per-message human approval. Sending requires ALL of: approved opportunity, approved message, `AUTOPILOT_OUTREACH_SENDING_ENABLED=true`, and a sender adapter wired in code (none ships enabled). Drafting never sends. |
 | **Backlink Monitoring** | Register acquired links; checks verify the link is live on the source page, classify `rel` (dofollow / nofollow / sponsored / ugc), capture anchor text, and detect loss or change between append-only checks. |
 | **Jobs** | Idempotency keys, lease locking, retry with backoff, dead-letter. Handlers for discovery, ingestion, extraction, verification, article generation, monthly refresh, source revalidation, backlink checks. |
-| **Multi-tenancy** | Every tenant-owned row carries `tenant_id`; services are bound to a tenant-scoped store that refuses cross-tenant reads, writes and references. PostgreSQL migrations include RLS tenant-isolation policies. Ready to grow into a multi-tenant SaaS without a rewrite; no billing/auth UI yet. |
+| **Multi-tenancy** | Every tenant-owned row carries `tenant_id`; services are bound to a tenant-scoped async store that refuses cross-tenant reads, writes and references. PostgreSQL adapter uses a connection pool, transaction-local `app.tenant_id` context, composite `(id, tenant_id)` foreign keys and `FORCE ROW LEVEL SECURITY`. |
+| **RBAC** | Tenant-bound actors (`operator`, `reviewer`) with separated permission sets; API keys stored as SHA-256 hashes only, returned once, never logged. Platform-admin token only guards provisioning. |
+| **Transactional outbox** | Idempotent events enqueued in the same transaction as the originating write, lease claiming, exponential backoff retry, dead-letter, append-only history. No external send/publish worker yet (PHASE 05). |
+| **Evidence contract** | `evidence_records` persists `evidence/1.0.0` fields with integrity digest re-verified on read; `MISSING` is explicit and never becomes zero. |
 
 ## Requirements
 
-- Node.js ≥ 22. Zero runtime dependencies.
-- PostgreSQL only when you move beyond the in-memory store adapter
-  (migrations in `migrations/`; the repository layer is the swap point).
+- Node.js ≥ 22. Runtime dependency: `pg` only (no ORM).
+- PostgreSQL when `AUTOPILOT_DATABASE_URL` is set (application role: non-owner,
+  `NOBYPASSRLS`). Without it, the in-memory test adapter is used (not durable).
+  Migrations live in `migrations/0001`–`0004`; role setup is
+  `scripts/db/roles.sql`.
 
 ## Run locally
 
 ```bash
 cp .env.example .env   # set AUTOPILOT_OPERATOR_TOKEN at minimum
-npm test               # 37 tests: unit, integration, security, tenancy
+npm test               # unit/contract/security/tenancy tests (PG tests skip if no test DB)
+npm run check          # syntax + full test suite
 npm start              # http://127.0.0.1:8787
+```
+
+PostgreSQL verification (isolated test database only — the CLI refuses anything
+without "test" in the database name or matching a production URL):
+
+```bash
+psql -d postgres -f scripts/db/roles.sql
+createdb -O autopilot_migrator brightai_p04_test
+AUTOPILOT_TEST_DATABASE_URL=postgresql://autopilot_migrator@localhost:5432/brightai_p04_test \
+  node src/core/db/migrate-cli.mjs
+AUTOPILOT_TEST_DATABASE_URL=postgresql://autopilot_app@localhost:5432/brightai_p04_test \
+  npm test
 ```
 
 ## API sketch
 
-Operator token (`Authorization: Bearer …`) on everything except
-`GET /api/health`; tenant scope via `X-Tenant-Id` header.
+`GET /api/health` is public. Platform-admin routes require
+`AUTOPILOT_OPERATOR_TOKEN` (`Authorization: Bearer …`). Tenant resources
+require a tenant-bound **actor API key** (issued once via the provisioning
+routes) and `X-Tenant-Id` must match that identity's tenant; each route checks
+an RBAC permission (e.g. operators verify/ingest, reviewers approve/publish).
 
 ```
-POST /api/tenants                              create tenant
+POST /api/tenants                              create tenant (platform admin)
+GET  /api/tenants                              list tenants (platform admin)
+POST /api/tenants/:id/actors                   create actor (platform admin)
+GET  /api/tenants/:id/actors                   list actors (platform admin)
+POST /api/tenants/:id/actors/:actorId/keys     issue API key (returned once)
+POST /api/tenants/:id/actors/:actorId/keys/:keyId/revoke
 GET  /api/research/health                      tenant health + integration flags
 POST /api/research/topics | registry | sources | ingest | verify | approve | reject
 POST /api/research/generate-article | publish-article   (publish-article accepts push_to_bright_ai)
+GET  /api/research/statistics
+POST /api/evidence | GET /api/evidence | GET /api/evidence?related_type=…&related_id=…
 POST /api/opportunities                        create (scored; policy violations auto-rejected)
 GET  /api/opportunities?status=approved
 POST /api/opportunities/:id/transition         { "to": "qualified" | "approved" | ... }
 POST /api/outreach/campaigns | templates | messages
+GET  /api/outreach/messages
 POST /api/outreach/messages/:id/submit|approve|reject|send|replied
 POST /api/backlinks                            register acquired link
+GET  /api/backlinks | /api/backlinks/summary | /api/backlinks/:id/history
 POST /api/backlinks/:id/check                  live/rel/anchor verification
-GET  /api/backlinks/summary | /api/backlinks/:id/history
 POST /api/jobs/enqueue | /api/jobs/drain
+GET  /api/jobs
+POST /api/outbox/events | GET /api/outbox/events | GET /api/outbox/events/:id | GET /api/outbox/events/:id/history
 GET  /api/bright-ai/health                     proxied integration check (fail-closed if unconfigured)
 ```
 
@@ -85,25 +116,33 @@ sent. The key is never logged or included in error messages.
 ## Project layout
 
 ```
-src/core/        config, errors, security (SSRF/rate-limit), schema, tenant store
+src/core/        config, errors, security (SSRF/rate-limit), schema,
+                 tenant store, evidence contract, rbac, outbox
+src/core/db/     postgres-adapter, memory-adapter, migration-engine, migrate-cli
 src/research/    discovery, fetcher, extraction, verification, reliability,
                  articles, seo, refresh, jobs, repositories
 src/modules/     opportunities, outreach, monitoring, brightai-client
 src/api/         routes + zero-dependency HTTP server
-src/platform.mjs composition root (multi-tenant)
-migrations/      PostgreSQL schema + RLS (0001–0003)
-test/            node --test suites (synthetic fixtures only)
+src/platform.mjs composition root (multi-tenant, async storage)
+migrations/      PostgreSQL schema + RLS + evidence/RBAC/outbox (0001–0004)
+scripts/db/      roles.sql (migrator / app / test role separation)
+test/            node --test suites (synthetic fixtures; PG integration when
+                 AUTOPILOT_TEST_DATABASE_URL is set)
 docs/            architecture + integration notes
 ```
 
 ## Status / not yet built
 
-- In-memory store adapter only; PostgreSQL adapter behind the same repository
-  interfaces is the production step (migrations provided, not applied anywhere).
+- PostgreSQL adapter, RLS, RBAC, migration management, evidence persistence and
+  transactional outbox are implemented and verified locally on an isolated
+  PostgreSQL test database. They are **not deployed**: no hosting decision,
+  no production database, no external mutations.
+- No outbox worker (PHASE 05) and no cron/scheduler process; jobs drain on
+  demand or via your scheduler.
 - No sender adapter (email provider) wired; outreach cannot send until one is
   implemented and enabled.
-- No cron/scheduler process; jobs drain on demand or via your scheduler.
-- No admin frontend, billing, or end-user auth (operator token only).
+- No admin frontend, billing, or end-user auth UI (platform-admin provisioning
+  token + tenant actor API keys only).
 - AI extraction and the BRIGHT AI integration are unconfigured by design.
 # BACKLINK-EARNING-AUTOPILOT
 # BACKLINK-EARNING-AUTOPILOT

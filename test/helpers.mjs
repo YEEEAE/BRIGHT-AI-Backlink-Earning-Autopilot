@@ -24,8 +24,9 @@ export function fakeFetch(routes) {
 }
 
 // Returns a tenant context (research + opportunities + outreach + monitoring)
-// with .platform attached for tenant/API tests.
-export function testEngine(overrides = {}) {
+// with .platform attached for tenant/API tests, plus human identities and API
+// keys bound to that tenant (operator + reviewer).
+export async function testEngine(overrides = {}) {
   const config = {
     ...loadConfig({}),
     operatorToken: 'test-operator-token',
@@ -36,6 +37,7 @@ export function testEngine(overrides = {}) {
   };
   const platform = createPlatform({
     config,
+    adapter: overrides.adapter,
     fetchImpl: overrides.fetchImpl || fakeFetch({
       'https://example.gov.sa/report': { body: `<html><body><p>${SOURCE_TEXT}</p></body></html>` },
     }),
@@ -43,22 +45,37 @@ export function testEngine(overrides = {}) {
     resolveHost: overrides.resolveHost || (async () => ['93.184.216.34']),
     provider: overrides.provider,
     sender: overrides.sender,
+    allowTestFetchAdapter: true,
   });
-  const tenant = platform.createTenant({ name: 'Test Tenant', slug: 'test-tenant' });
-  const ctx = platform.tenant(tenant.id);
+  const slug = overrides.slug || 'test-tenant';
+  const tenant = await platform.createTenant({ name: overrides.name || 'Test Tenant', slug });
+  const operatorActor = await platform.createActor(tenant.id, { name: 'operator-1', role: 'operator' });
+  const reviewerActor = await platform.createActor(tenant.id, { name: 'reviewer-1', role: 'reviewer' });
+  const operatorKey = await platform.issueApiKey(tenant.id, operatorActor.id, { label: 'test-operator-key' });
+  const reviewerKey = await platform.issueApiKey(tenant.id, reviewerActor.id, { label: 'test-reviewer-key' });
+  const ctx = await platform.tenant(tenant.id);
   ctx.platform = platform;
   ctx.config = config;
+  ctx.tenant = tenant;
+  ctx.operatorActor = operatorActor;
+  ctx.reviewerActor = reviewerActor;
+  ctx.keys = { operator: operatorKey.key, reviewer: reviewerKey.key };
+  ctx.auth = {
+    operator: { authorization: `Bearer ${operatorKey.key}`, 'x-tenant-id': tenant.id },
+    reviewer: { authorization: `Bearer ${reviewerKey.key}`, 'x-tenant-id': tenant.id },
+    admin: { authorization: 'Bearer test-operator-token' },
+  };
   return ctx;
 }
 
-export function seedTopicAndSource(engine) {
-  const topic = engine.repos.topics.create({
+export async function seedTopicAndSource(engine) {
+  const topic = await engine.repos.topics.create({
     title: 'Shadow AI في السعودية (اختبار)', slug: 'shadow-ai',
     description: 'test topic', language: 'ar', geography: 'Saudi Arabia', industry: null,
   });
-  engine.discovery.registerDomain(
+  await engine.discovery.registerDomain(
     { domain: 'example.gov.sa', publisher: 'جهة اختبار حكومية', source_type: 'government' }, 'tester');
-  const { source } = engine.discovery.registerSource({
+  const { source } = await engine.discovery.registerSource({
     publisher: 'جهة اختبار حكومية', title: 'تقرير اختبار', source_type: 'government',
     source_url: 'https://example.gov.sa/report', publication_date: '2026-01-15',
   }, 'tester');
@@ -66,10 +83,10 @@ export function seedTopicAndSource(engine) {
 }
 
 export async function approvedStatistic(engine) {
-  const { topic, source } = seedTopicAndSource(engine);
+  const { topic, source } = await seedTopicAndSource(engine);
   const { candidates } = await engine.discovery.ingestSource(source.id, { topicId: topic.id, actor: 'tester' });
   const stat = candidates[0];
-  engine.verification.updateContext(stat.id, {
+  await engine.verification.updateContext(stat.id, {
     population: 'enterprises participating in the survey',
     geography: 'Saudi Arabia',
     sample_size: 1200,
@@ -77,6 +94,6 @@ export async function approvedStatistic(engine) {
     metric_name: 'نسبة المؤسسات التي أبلغت عن استخدام Shadow AI (بيانات اختبار)',
   }, { actor: 'tester' });
   const { statistic } = await engine.verification.verifyStatistic(stat.id, { actor: 'tester' });
-  const approved = engine.verification.approveStatistic(statistic.id, { actor: 'operator-1' });
+  const approved = await engine.verification.approveStatistic(statistic.id, { actor: 'operator-1' });
   return { topic, source, statistic: approved };
 }

@@ -57,14 +57,14 @@ export function createAiProvider({ config, fetchImpl = globalThis.fetch }) {
 }
 
 export function createExtractionService({ repos, config, provider = null }) {
-  const enabled = () => config.extractionEnabled && config.extractionModelApproved && provider;
+  const enabled = () => Boolean(config.extractionEnabled && config.extractionModelApproved && provider);
 
   async function extractFromSource(sourceId, { topicId, actor, sourceText }) {
-    const source = repos.sources.byId(sourceId);
+    const source = await repos.sources.byId(sourceId);
     if (!source) throw err.notFound('source');
     if (!enabled()) {
-      repos.sources.update(sourceId, { extraction_status: 'disabled' });
-      repos.log('source', sourceId, 'extract', actor, 'disabled',
+      await repos.sources.update(sourceId, { extraction_status: 'disabled' });
+      await repos.log('source', sourceId, 'extract', actor, 'disabled',
         { reason: 'extraction disabled until owner approves a model' });
       throw err.disabled(
         'AI extraction is disabled until the owner approves a model '
@@ -80,7 +80,7 @@ export function createExtractionService({ repos, config, provider = null }) {
       const grounded = numberAppearsInText(candidate.metric_value, sourceText)
         && normalizeDigits(sourceText).includes(normalizeDigits(candidate.source_excerpt).slice(0, 80));
       if (!grounded) { dropped.push(candidate); continue; }
-      accepted.push(repos.statistics.create({
+      accepted.push(await repos.statistics.create({
         topic_id: topicId,
         source_id: sourceId,
         publication_date: source.publication_date,
@@ -89,8 +89,8 @@ export function createExtractionService({ repos, config, provider = null }) {
         verification_status: 'EXTRACTED',
       }));
     }
-    repos.sources.update(sourceId, { extraction_status: 'extracted' });
-    repos.log('source', sourceId, 'extract', actor, 'ok',
+    await repos.sources.update(sourceId, { extraction_status: 'extracted' });
+    await repos.log('source', sourceId, 'extract', actor, 'ok',
       { accepted: accepted.length, dropped_ungrounded: dropped.length, provider: provider.name });
     return { accepted, dropped };
   }

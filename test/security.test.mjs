@@ -23,13 +23,13 @@ test('SSRF: https only, localhost/private/metadata refused', () => {
 });
 
 test('SSRF: DNS answer pointing private is refused', async () => {
-  const engine = testEngine({ resolveHost: async () => ['10.1.2.3'] });
+  const engine = await testEngine({ resolveHost: async () => ['10.1.2.3'] });
   await assert.rejects(
     engine.fetcher.fetchText('https://example.gov.sa/report'), /private address/);
 });
 
 test('SSRF: redirect to private host is revalidated and refused', async () => {
-  const engine = testEngine({
+  const engine = await testEngine({
     fetchImpl: fakeFetch({ '*': { redirect: 'https://169.254.169.254/latest/meta-data/' } }),
   });
   await assert.rejects(
@@ -37,7 +37,7 @@ test('SSRF: redirect to private host is revalidated and refused', async () => {
 });
 
 test('fetcher: allowlist, content type, and size limits enforced', async () => {
-  const engine = testEngine({
+  const engine = await testEngine({
     fetchImpl: fakeFetch({
       'https://example.gov.sa/report': { body: 'x', contentType: 'application/octet-stream' },
     }),
@@ -47,7 +47,7 @@ test('fetcher: allowlist, content type, and size limits enforced', async () => {
   await assert.rejects(engine.fetcher.fetchText('https://other.example/report',
     { allowedDomains: new Set(['example.gov.sa']) }), /allowlist/);
 
-  const small = testEngine({
+  const small = await testEngine({
     config: { fetchMaxBytes: 10 },
     fetchImpl: fakeFetch({ '*': { body: 'x'.repeat(100) } }),
   });
@@ -55,8 +55,8 @@ test('fetcher: allowlist, content type, and size limits enforced', async () => {
 });
 
 test('extraction disabled by default; enabling needs model approval', async () => {
-  const engine = testEngine();
-  const { topic, source } = seedTopicAndSource(engine);
+  const engine = await testEngine();
+  const { topic, source } = await seedTopicAndSource(engine);
   assert.equal(engine.extraction.isEnabled(), false);
   await assert.rejects(engine.extraction.extractFromSource(source.id,
     { topicId: topic.id, actor: 't', sourceText: SOURCE_TEXT }), /disabled until the owner approves/);
@@ -76,11 +76,11 @@ test('prompt injection: invented numbers from a hostile page are dropped', async
       ],
     }),
   };
-  const engine = testEngine({
+  const engine = await testEngine({
     config: { extractionEnabled: true, extractionModelApproved: true },
     provider,
   });
-  const { topic, source } = seedTopicAndSource(engine);
+  const { topic, source } = await seedTopicAndSource(engine);
   const { accepted, dropped } = await engine.extraction.extractFromSource(source.id,
     { topicId: topic.id, actor: 't', sourceText: hostile });
   assert.equal(accepted.length, 1);
@@ -90,19 +90,19 @@ test('prompt injection: invented numbers from a hostile page are dropped', async
 });
 
 test('extraction schema validation rejects malformed provider output', async () => {
-  const engine = testEngine({
+  const engine = await testEngine({
     config: { extractionEnabled: true, extractionModelApproved: true },
     provider: { name: 'fake', extract: async () => ({ statistics: [{ metric_value: 'lots' }] }) },
   });
-  const { topic, source } = seedTopicAndSource(engine);
+  const { topic, source } = await seedTopicAndSource(engine);
   await assert.rejects(engine.extraction.extractFromSource(source.id,
     { topicId: topic.id, actor: 't', sourceText: SOURCE_TEXT }), /statistics\[0\]/);
 });
 
 test('XSS: source-controlled text is escaped in article HTML', async () => {
-  const engine = testEngine();
-  const { topic, source } = seedTopicAndSource(engine);
-  const stat = engine.repos.statistics.create({
+  const engine = await testEngine();
+  const { topic, source } = await seedTopicAndSource(engine);
+  const stat = await engine.repos.statistics.create({
     topic_id: topic.id, source_id: source.id,
     metric_name: '<script>alert(1)</script> اختبار',
     metric_value: 42, metric_unit: '%', metric_definition: '', population: 'enterprises',
@@ -112,8 +112,8 @@ test('XSS: source-controlled text is escaped in article HTML', async () => {
     source_url: 'https://example.gov.sa/report',
   });
   const { statistic } = await engine.verification.verifyStatistic(stat.id, { actor: 't' });
-  engine.verification.approveStatistic(statistic.id, { actor: 'op' });
-  const article = engine.articles.generateArticle(topic.id, { actor: 'op' });
+  await engine.verification.approveStatistic(statistic.id, { actor: 'op' });
+  const article = await engine.articles.generateArticle(topic.id, { actor: 'op' });
   assert.doesNotMatch(article.content_html, /<script>alert/);
   assert.match(article.content_html, /&lt;script&gt;/);
 });

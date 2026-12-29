@@ -160,10 +160,20 @@ test('evidence contract: tampering breaks integrity verification', () => {
   assert.throws(() => assertEvidenceIntegrity({ ...record, evidence_integrity: null }), /missing/);
 });
 
+test('numericEvidenceValue parses Arabic-Indic digits and decimal commas', () => {
+  const rec = (raw) => ({ evidence_class: 'FACT_VERIFIED', verification_result: 'pass', verified_value: raw });
+  assert.equal(numericEvidenceValue(rec('١٢٫٥')), 12.5);
+  assert.equal(numericEvidenceValue(rec('12,5')), 12.5);
+  assert.equal(numericEvidenceValue(rec('1,200')), 1200);
+  assert.equal(numericEvidenceValue(rec('1,234.5')), 1234.5);
+  assert.equal(numericEvidenceValue(rec('٤٢٪')), null);
+  assert.equal(numericEvidenceValue(rec('abc')), null);
+});
+
 test('existing verification evidence rows expose provenance fields the contract maps onto', async () => {
-  const engine = testEngine();
+  const engine = await testEngine();
   const { statistic } = await approvedStatistic(engine);
-  const rows = engine.repos.evidence.byStatistic(statistic.id);
+  const rows = await engine.repos.evidence.byStatistic(statistic.id);
   assert.ok(rows.length >= 3);
   for (const row of rows) {
     assert.ok(row.source_id, 'evidence must carry source_id');

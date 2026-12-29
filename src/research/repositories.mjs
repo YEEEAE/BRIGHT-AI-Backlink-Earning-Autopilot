@@ -1,6 +1,29 @@
-// Repository layer: the only code that touches tables. Services depend on
-// these interfaces, so the pg adapter can replace the store adapter 1:1.
+// Async repository layer (P04): the only code that touches tables. Services
+// depend on these interfaces, so the PostgreSQL adapter and the in-memory test
+// adapter are interchangeable. Every query is expressed as a targeted filter
+// or lookup — never "load the whole table and filter in memory".
 import { fingerprint } from '../core/store.mjs';
+import { err } from '../core/errors.mjs';
+import {
+  createEvidenceRecord,
+  validateEvidenceRecord,
+  assertEvidenceIntegrity,
+} from '../core/evidence.mjs';
+
+const EVIDENCE_RECORD_FIELDS = [
+  'evidence_id', 'tenant_id', 'source_url', 'canonical_url', 'captured_at',
+  'content_fingerprint', 'evidence_type', 'exact_excerpt', 'evidence_class',
+  'extracted_value', 'verified_value', 'verification_method',
+  'verification_version', 'verification_result', 'actor', 'related_type',
+  'related_id', 'evidence_integrity', 'contract_version',
+];
+
+function evidenceFromRow(row) {
+  if (!row) return null;
+  const record = Object.fromEntries(EVIDENCE_RECORD_FIELDS.map((f) => [f, row[f] ?? null]));
+  assertEvidenceIntegrity(record);
+  return record;
+}
 
 export function createRepositories(store) {
   const log = (entityType, entityId, action, actor, result, details = {}) =>
@@ -14,16 +37,20 @@ export function createRepositories(store) {
     topics: {
       create: (f) => store.insert('research_topics', { status: 'active', ...f }),
       byId: (id) => store.get('research_topics', id),
-      bySlug: (slug) => store.findOne('research_topics', (t) => t.slug === slug),
-      list: () => store.all('research_topics'),
+      bySlug: async (slug) => (await store.select('research_topics', {
+        where: [['slug', 'eq', slug]], limit: 1,
+      }))[0] || null,
+      list: () => store.select('research_topics', { orderBy: [['created_at', 'asc']] }),
     },
     registry: {
-      create: (f) => store.insert('research_source_registry', { enabled: true, ...f }),
-      list: () => store.all('research_source_registry'),
-      enabledDomains: () => new Set(
-        store.find('research_source_registry', (r) => r.enabled).map((r) => r.domain)),
-      byDomain: (domain) => store.findOne('research_source_registry',
-        (r) => domain === r.domain || domain.endsWith(`.${r.domain}`)),
+      create: (f) => store.insert('research_source_registry', { enabled: true, feed_url: null, ...f }),
+      list: () => store.select('research_source_registry', { orderBy: [['created_at', 'asc']] }),
+      enabledDomains: async () => new Set((await store.select('research_source_registry', {
+        where: [['enabled', 'eq', true]],
+      })).map((r) => r.domain)),
+      byDomain: async (domain) => (await store.select('research_source_registry', {
+        where: [['domain', 'domainOrSubdomain', domain]], limit: 1,
+      }))[0] || null,
     },
     sources: {
       create: (f) => store.insert('research_sources', {
@@ -32,10 +59,14 @@ export function createRepositories(store) {
         last_checked_at: null, content_fingerprint: null, metadata: {}, registry_id: null, ...f,
       }),
       byId: (id) => store.get('research_sources', id),
-      byCanonicalUrl: (url) => store.findOne('research_sources', (s) => s.canonical_url === url),
-      byFingerprint: (fp) => store.findOne('research_sources', (s) => s.content_fingerprint === fp),
+      byCanonicalUrl: async (url) => (await store.select('research_sources', {
+        where: [['canonical_url', 'eq', url]], limit: 1,
+      }))[0] || null,
+      byFingerprint: async (fp) => (await store.select('research_sources', {
+        where: [['content_fingerprint', 'eq', fp]], limit: 1,
+      }))[0] || null,
       update: (id, patch) => store.update('research_sources', id, patch),
-      list: () => store.all('research_sources'),
+      list: () => store.select('research_sources', { orderBy: [['created_at', 'asc']] }),
     },
     statistics: {
       create: (f) => store.insert('research_statistics', {
@@ -44,26 +75,100 @@ export function createRepositories(store) {
       }),
       byId: (id) => store.get('research_statistics', id),
       update: (id, patch) => store.update('research_statistics', id, patch),
-      list: () => store.all('research_statistics'),
-      byTopic: (topicId) => store.find('research_statistics', (s) => s.topic_id === topicId),
-      bySource: (sourceId) => store.find('research_statistics', (s) => s.source_id === sourceId),
-      byStatus: (status) => store.find('research_statistics', (s) => s.verification_status === status),
-      addRevision(statistic, reason, actor) {
-        const existing = store.find('research_statistic_revisions',
-          (r) => r.statistic_id === statistic.id);
+      list: () => store.select('research_statistics', { orderBy: [['created_at', 'asc']] }),
+      byTopic: (topicId) => store.select('research_statistics', {
+        where: [['topic_id', 'eq', topicId]], orderBy: [['created_at', 'asc']],
+      }),
+      bySource: (sourceId) => store.select('research_statistics', {
+        where: [['source_id', 'eq', sourceId]], orderBy: [['created_at', 'asc']],
+      }),
+      byStatus: (status) => store.select('research_statistics', {
+        where: [['verification_status', 'eq', status]], orderBy: [['created_at', 'asc']],
+      }),
+      async addRevision(statistic, reason, actor) {
+        const revision = await store.count('research_statistic_revisions', {
+          where: [['statistic_id', 'eq', statistic.id]],
+        });
         return store.insert('research_statistic_revisions', {
           statistic_id: statistic.id,
-          revision: existing.length + 1,
+          revision: revision + 1,
           snapshot: statistic,
           change_reason: reason,
           changed_by: actor,
         });
       },
-      revisions: (id) => store.find('research_statistic_revisions', (r) => r.statistic_id === id),
+      revisions: (id) => store.select('research_statistic_revisions', {
+        where: [['statistic_id', 'eq', id]], orderBy: [['revision', 'asc']],
+      }),
     },
     evidence: {
       add: (f) => store.insert('research_evidence', { reviewer_notes: null, ...f }),
-      byStatistic: (id) => store.find('research_evidence', (e) => e.statistic_id === id),
+      byStatistic: (id) => store.select('research_evidence', {
+        where: [['statistic_id', 'eq', id]], orderBy: [['created_at', 'asc']],
+      }),
+    },
+    // P04 evidence contract persistence (evidence/1.0.0).
+    evidenceRecords: {
+      async save(input) {
+        const tenantId = store.tenantId;
+        if (!tenantId) throw err.validation('tenant context is required to save evidence');
+        if (input?.tenant_id !== undefined && input?.tenant_id !== null && input.tenant_id !== tenantId) {
+          throw err.forbidden('evidence tenant_id does not match the tenant context');
+        }
+        let record;
+        if (input?.evidence_integrity !== undefined && input?.evidence_integrity !== null) {
+          if (input.tenant_id !== tenantId) {
+            throw err.conflict('evidence integrity is bound to a different tenant_id');
+          }
+          record = validateEvidenceRecord(input);
+          record.evidence_integrity = input.evidence_integrity;
+        } else {
+          const { evidence_integrity: _ignored, ...rest } = input || {};
+          record = createEvidenceRecord({ ...rest, tenant_id: tenantId });
+        }
+        // Verify the digest before persisting so tampered records cannot enter.
+        assertEvidenceIntegrity(record);
+        const row = await store.insert('evidence_records', {
+          evidence_id: record.evidence_id,
+          source_url: record.source_url,
+          canonical_url: record.canonical_url,
+          captured_at: record.captured_at,
+          content_fingerprint: record.content_fingerprint,
+          evidence_type: record.evidence_type,
+          exact_excerpt: record.exact_excerpt,
+          evidence_class: record.evidence_class,
+          extracted_value: record.extracted_value,
+          verified_value: record.verified_value,
+          verification_method: record.verification_method,
+          verification_version: record.verification_version,
+          verification_result: record.verification_result,
+          actor: record.actor,
+          related_type: record.related_type,
+          related_id: record.related_id,
+          evidence_integrity: record.evidence_integrity,
+          contract_version: record.contract_version,
+        });
+        return evidenceFromRow(row);
+      },
+      async byEvidenceId(evidenceId) {
+        const row = (await store.select('evidence_records', {
+          where: [['evidence_id', 'eq', evidenceId]], limit: 1,
+        }))[0];
+        return evidenceFromRow(row || null);
+      },
+      async byRelated(relatedType, relatedId) {
+        const rows = await store.select('evidence_records', {
+          where: [['related_type', 'eq', relatedType], ['related_id', 'eq', relatedId]],
+          orderBy: [['created_at', 'asc']],
+        });
+        return rows.map(evidenceFromRow);
+      },
+      async list() {
+        const rows = await store.select('evidence_records', {
+          orderBy: [['created_at', 'asc']],
+        });
+        return rows.map(evidenceFromRow);
+      },
     },
     articles: {
       create: (f) => store.insert('research_articles', {
@@ -71,34 +176,43 @@ export function createRepositories(store) {
         published_at: null, last_reviewed_at: null, next_review_at: null, ...f,
       }),
       byId: (id) => store.get('research_articles', id),
-      bySlug: (slug, language = 'ar') => store.findOne('research_articles',
-        (a) => a.slug === slug && a.language === language),
+      bySlug: async (slug, language = 'ar') => (await store.select('research_articles', {
+        where: [['slug', 'eq', slug], ['language', 'eq', language]], limit: 1,
+      }))[0] || null,
       update: (id, patch) => store.update('research_articles', id, patch),
-      list: () => store.all('research_articles'),
+      list: () => store.select('research_articles', { orderBy: [['created_at', 'asc']] }),
       linkStatistic: (articleId, statisticId, citationNo) =>
         store.insert('research_article_statistics', {
           article_id: articleId, statistic_id: statisticId, citation_no: citationNo,
         }),
-      unlinkAll(articleId) {
-        for (const link of store.find('research_article_statistics', (l) => l.article_id === articleId)) {
-          store.delete('research_article_statistics', link.id);
-        }
+      async unlinkAll(articleId) {
+        await store.deleteWhere('research_article_statistics', [['article_id', 'eq', articleId]]);
       },
-      statisticsOf: (articleId) => store
-        .find('research_article_statistics', (l) => l.article_id === articleId)
-        .sort((a, b) => a.citation_no - b.citation_no),
-      articlesUsing: (statisticId) => store
-        .find('research_article_statistics', (l) => l.statistic_id === statisticId)
-        .map((l) => store.get('research_articles', l.article_id))
-        .filter(Boolean),
-      addRevision(article, reason, actor) {
-        const existing = store.find('research_article_revisions', (r) => r.article_id === article.id);
+      statisticsOf: (articleId) => store.select('research_article_statistics', {
+        where: [['article_id', 'eq', articleId]], orderBy: [['citation_no', 'asc']],
+      }),
+      async articlesUsing(statisticId) {
+        const links = await store.select('research_article_statistics', {
+          where: [['statistic_id', 'eq', statisticId]],
+        });
+        if (!links.length) return [];
+        const ids = [...new Set(links.map((l) => l.article_id))];
+        const articles = await store.select('research_articles', { where: [['id', 'in', ids]] });
+        const byId = new Map(articles.map((a) => [a.id, a]));
+        return links.map((l) => byId.get(l.article_id)).filter(Boolean);
+      },
+      async addRevision(article, reason, actor) {
+        const version = await store.count('research_article_revisions', {
+          where: [['article_id', 'eq', article.id]],
+        });
         return store.insert('research_article_revisions', {
-          article_id: article.id, version: existing.length + 1,
+          article_id: article.id, version: version + 1,
           snapshot: article, change_reason: reason, changed_by: actor,
         });
       },
-      revisions: (id) => store.find('research_article_revisions', (r) => r.article_id === id),
+      revisions: (id) => store.select('research_article_revisions', {
+        where: [['article_id', 'eq', id]], orderBy: [['version', 'asc']],
+      }),
     },
     jobs: {
       create: (f) => store.insert('research_jobs', {
@@ -106,14 +220,26 @@ export function createRepositories(store) {
         last_error: null, payload: {}, ...f,
       }),
       byId: (id) => store.get('research_jobs', id),
-      byIdempotencyKey: (key) => store.findOne('research_jobs', (j) => j.idempotency_key === key),
+      byIdempotencyKey: async (key) => (await store.select('research_jobs', {
+        where: [['idempotency_key', 'eq', key]], limit: 1,
+      }))[0] || null,
       update: (id, patch) => store.update('research_jobs', id, patch),
-      list: () => store.all('research_jobs'),
+      list: () => store.select('research_jobs', { orderBy: [['created_at', 'asc']] }),
+      runnable: (t) => store.select('research_jobs', {
+        where: [
+          ['status', 'in', ['queued', 'running']],
+          ['run_after', 'lte', t.toISOString()],
+          { any: [['lease_expires_at', 'isNull'], ['lease_expires_at', 'lte', t.toISOString()]] },
+        ],
+        orderBy: [['run_after', 'asc'], ['created_at', 'asc']],
+      }),
     },
     logs: {
-      list: () => store.all('research_verification_logs'),
-      byEntity: (type, id) => store.find('research_verification_logs',
-        (l) => l.entity_type === type && l.entity_id === String(id)),
+      list: () => store.select('research_verification_logs', { orderBy: [['created_at', 'asc']] }),
+      byEntity: (type, id) => store.select('research_verification_logs', {
+        where: [['entity_type', 'eq', type], ['entity_id', 'eq', String(id)]],
+        orderBy: [['created_at', 'asc']],
+      }),
     },
   };
 }

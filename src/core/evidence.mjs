@@ -6,6 +6,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { err } from './errors.mjs';
 import { httpsUrl } from './schema.mjs';
+import { normalizeDigits } from './security.mjs';
 
 export const EVIDENCE_CONTRACT_VERSION = 'evidence/1.0.0';
 
@@ -203,14 +204,35 @@ export function assertEvidenceIntegrity(record) {
   return true;
 }
 
+function parseLocalizedNumber(raw) {
+  let s = normalizeDigits(String(raw)).trim().replace(/\s/g, '');
+  // Decimal vs thousands separator:
+  //  - both '.' and ',' -> '.' is decimal, ',' is thousands
+  //  - only ',' -> one comma followed by 1-2 digits is a decimal comma (12,5 -> 12.5);
+  //    otherwise commas are thousands separators (1,200 -> 1200)
+  if (s.includes('.') && s.includes(',')) {
+    s = s.replaceAll(',', '');
+  } else if (s.includes(',')) {
+    const parts = s.split(',');
+    if (parts.length === 2 && /^\d{1,2}$/.test(parts[1]) && parts[0].length <= 15) {
+      s = `${parts[0]}.${parts[1]}`;
+    } else {
+      s = s.replaceAll(',', '');
+    }
+  }
+  if (!/^[+-]?(\d+(\.\d+)?|\.\d+)$/.test(s)) return null;
+  const parsed = Number(s);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 // Converts an evidence record to a numeric signal without inventing zero.
 // MISSING, null, non-numeric or failed verification -> null (not 0).
+// Arabic-Indic digits (١٢٫٥) and decimal commas (12,5) are parsed correctly.
 export function numericEvidenceValue(record) {
   if (!record || record.evidence_class === 'MISSING') return null;
   if (record.verification_result === 'fail') return null;
   const raw = record.verified_value ?? record.extracted_value;
   if (raw === null || raw === undefined || raw === '') return null;
   if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
-  const parsed = Number(String(raw).replace(/[,\s]/g, ''));
-  return Number.isFinite(parsed) ? parsed : null;
+  return parseLocalizedNumber(raw);
 }

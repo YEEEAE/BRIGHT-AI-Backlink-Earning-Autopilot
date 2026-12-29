@@ -1,141 +1,302 @@
-// HTTP API. Operator token required for everything except GET /health.
-// Tenant scope via X-Tenant-Id header; unknown tenant -> 404, and services
-// are tenant-scoped so ids from another tenant simply do not resolve.
+// HTTP API. GET /api/health is public. Platform-admin routes (tenant/actor/API
+// key provisioning) require AUTOPILOT_OPERATOR_TOKEN. Every tenant resource
+// requires a tenant-bound actor API key; X-Tenant-Id must match the identity's
+// tenant and each route enforces an RBAC permission. The actor recorded in
+// audits/approvals is the authenticated human identity, never a hardcoded
+// 'operator' string and never the system worker identity.
 import { err } from '../core/errors.mjs';
 import { RateLimiter, tokenMatches } from '../core/security.mjs';
 import { pagination, pageResult, validateTopic } from '../core/schema.mjs';
+import { assertCan } from '../core/rbac.mjs';
 
 export function createRouter(platform) {
   const { config } = platform;
   const limiter = new RateLimiter({ perMinute: config.rateLimitPerMinute });
 
-  function requireOperator(headers) {
-    if (!config.operatorToken) throw err.disabled('AUTOPILOT_OPERATOR_TOKEN is not configured');
-    const provided = (headers.authorization || '').replace(/^Bearer\s+/i, '');
-    if (!tokenMatches(provided, config.operatorToken)) throw err.unauthorized();
-  }
-  function requireTenant(headers) {
-    const tenantId = headers['x-tenant-id'];
-    if (!tenantId) throw err.validation('X-Tenant-Id header is required');
-    return platform.tenant(tenantId);
+  function bearer(headers) {
+    const value = headers.authorization || headers.Authorization || '';
+    return String(value).replace(/^Bearer\s+/i, '').trim();
   }
 
-  async function handle({ method, path, query = {}, headers = {}, body = {}, actor = 'operator' }) {
+  function requirePlatformAdmin(headers) {
+    if (!config.operatorToken) throw err.disabled('AUTOPILOT_OPERATOR_TOKEN is not configured');
+    const provided = bearer(headers);
+    if (!tokenMatches(provided, config.operatorToken)) throw err.unauthorized();
+  }
+
+  async function requireActor(headers) {
+    const token = bearer(headers);
+    if (!token) throw err.unauthorized('tenant actor API key required');
+    const identity = await platform.authenticateApiKey(token);
+    if (!identity) throw err.unauthorized('invalid or revoked actor API key');
+    return identity;
+  }
+
+  function requirePermission(identity, permission) {
+    assertCan(identity.role, permission);
+  }
+
+  async function handle({ method, path, query = {}, headers = {}, body = {} }) {
     limiter.check(headers['x-forwarded-for'] || 'local');
     const seg = path.split('/').filter(Boolean); // ['api', ...]
     if (seg[0] !== 'api') throw err.notFound('route');
     const rest = seg.slice(1);
 
     if (method === 'GET' && rest.join('/') === 'health') {
-      return { status: 200, json: { status: 'ok', bright_ai_integration_enabled: platform.brightAi.isEnabled() } };
+      return {
+        status: 200,
+        json: {
+          status: 'ok',
+          bright_ai_integration_enabled: platform.brightAi.isEnabled(),
+          storage_adapter: platform.storageKind,
+        },
+      };
     }
-    requireOperator(headers);
 
+    // ---- Platform-admin routes (protected provisioning, never public) ----
     if (rest[0] === 'tenants') {
+      requirePlatformAdmin(headers);
+      const tenantId = rest[1];
       if (method === 'POST' && rest.length === 1) {
-        return { status: 201, json: platform.createTenant(body) };
+        return { status: 201, json: await platform.createTenant(body) };
       }
-      if (method === 'GET' && rest.length === 1) return { status: 200, json: platform.listTenants() };
+      if (method === 'GET' && rest.length === 1) {
+        return { status: 200, json: await platform.listTenants() };
+      }
+      if (rest[2] === 'actors' && rest.length === 3) {
+        if (method === 'POST') return { status: 201, json: await platform.createActor(tenantId, body) };
+        if (method === 'GET') return { status: 200, json: await platform.listActors(tenantId) };
+      }
+      if (rest[2] === 'actors' && rest[4] === 'keys' && rest.length === 5 && method === 'POST') {
+        return { status: 201, json: await platform.issueApiKey(tenantId, rest[3], body) };
+      }
+      if (rest[2] === 'actors' && rest[4] === 'keys' && rest[6] === 'revoke' && rest.length === 7 && method === 'POST') {
+        return { status: 200, json: await platform.revokeApiKey(tenantId, rest[3], rest[5]) };
+      }
       throw err.notFound('route');
     }
-    if (rest[0] === 'bright-ai' && method === 'GET' && rest[1] === 'health') {
+
+    if (rest[0] === 'bright-ai' && method === 'GET' && rest[1] === 'health' && rest.length === 2) {
+      requirePlatformAdmin(headers);
       return { status: 200, json: await platform.brightAi.health() };
     }
 
-    const ctx = requireTenant(headers);
+    // ---- Actor-authenticated tenant routes ----
+    const identity = await requireActor(headers);
+    const headerTenant = headers['x-tenant-id'];
+    if (!headerTenant) throw err.validation('X-Tenant-Id header is required');
+    if (headerTenant !== identity.tenant_id) {
+      throw err.forbidden('API key is not authorized for the requested tenant');
+    }
+    const ctx = await platform.tenant(identity.tenant_id);
+    const actor = identity.actor_name;
     const [resource, id, action] = rest;
 
     // ---- Research discovery / verification / articles ----
     if (resource === 'research') {
-      if (method === 'GET' && id === 'health') return { status: 200, json: ctx.health() };
-      if (method === 'POST' && id === 'topics') {
-        return { status: 201, json: ctx.repos.topics.create(validateTopic(body)) };
+      if (method === 'GET' && id === 'health') {
+        requirePermission(identity, 'research:read');
+        return { status: 200, json: await ctx.health() };
       }
-      if (method === 'GET' && id === 'topics') return { status: 200, json: ctx.repos.topics.list() };
+      if (method === 'POST' && id === 'topics') {
+        requirePermission(identity, 'research:write');
+        return { status: 201, json: await ctx.repos.topics.create(validateTopic(body)) };
+      }
+      if (method === 'GET' && id === 'topics') {
+        requirePermission(identity, 'research:read');
+        return { status: 200, json: await ctx.repos.topics.list() };
+      }
       if (method === 'POST' && id === 'registry') {
-        return { status: 201, json: ctx.discovery.registerDomain(body, actor) };
+        requirePermission(identity, 'research:write');
+        return { status: 201, json: await ctx.discovery.registerDomain(body, actor) };
       }
       if (method === 'POST' && id === 'sources') {
-        return { status: 201, json: ctx.discovery.registerSource(body, actor) };
+        requirePermission(identity, 'research:write');
+        return { status: 201, json: await ctx.discovery.registerSource(body, actor) };
       }
       if (method === 'POST' && id === 'ingest') {
+        requirePermission(identity, 'research:ingest');
         return { status: 200, json: await ctx.discovery.ingestSource(body.source_id, { topicId: body.topic_id, actor }) };
       }
       if (method === 'POST' && id === 'verify') {
+        requirePermission(identity, 'research:verify');
         return { status: 200, json: await ctx.verification.verifyStatistic(body.statistic_id, { actor }) };
       }
       if (method === 'POST' && id === 'approve') {
-        return { status: 200, json: ctx.verification.approveStatistic(body.statistic_id, { actor }) };
+        requirePermission(identity, 'research:approve_statistic');
+        return { status: 200, json: await ctx.verification.approveStatistic(body.statistic_id, { actor }) };
       }
       if (method === 'POST' && id === 'reject') {
-        return { status: 200, json: ctx.verification.rejectStatistic(body.statistic_id, { actor, reason: body.reason }) };
+        requirePermission(identity, 'research:reject_statistic');
+        return { status: 200, json: await ctx.verification.rejectStatistic(body.statistic_id, { actor, reason: body.reason }) };
       }
       if (method === 'POST' && id === 'generate-article') {
-        return { status: 201, json: ctx.articles.generateArticle(body.topic_id, { actor, slug: body.slug || null }) };
+        requirePermission(identity, 'research:generate_article');
+        return { status: 201, json: await ctx.articles.generateArticle(body.topic_id, { actor, slug: body.slug || null }) };
       }
       if (method === 'POST' && id === 'publish-article') {
-        const article = ctx.articles.publishArticle(body.article_id, { actor });
-        let brightAi = { attempted: false };
-        if (body.push_to_bright_ai) {
-          brightAi = { attempted: true, result: await platform.brightAi.publishResearchArticle(article) };
-        }
-        return { status: 200, json: { article, bright_ai: brightAi } };
+        requirePermission(identity, 'article:approve_publication');
+        // Publish and (optionally) the external publication intent are written
+        // in one transaction; no network call is performed here (outbox only).
+        return ctx.transaction(async (tx) => {
+          const article = await tx.articles.publishArticle(body.article_id, { actor });
+          let brightAi = { attempted: false };
+          if (body.push_to_bright_ai) {
+            const { event } = await tx.outbox.enqueue({
+              event_type: 'brightai.research_article.publish',
+              aggregate_type: 'research_article',
+              aggregate_id: article.id,
+              idempotency_key: `article_publish:${article.id}:v${article.article_version}`,
+              payload: {
+                article_id: article.id, slug: article.slug,
+                canonical_url: article.canonical_url, language: article.language,
+                article_version: article.article_version,
+              },
+              actor,
+            });
+            brightAi = {
+              queued: true, outbox_event_id: event.id,
+              idempotency_key: event.idempotency_key,
+            };
+          }
+          return { status: 200, json: { article, bright_ai: brightAi } };
+        });
       }
       if (method === 'GET' && id === 'statistics') {
-        const rows = ctx.repos.statistics.list();
+        requirePermission(identity, 'research:read');
+        const rows = await ctx.repos.statistics.list();
         const p = pagination(query);
         return { status: 200, json: pageResult(rows.slice(p.offset, p.offset + p.perPage), rows.length, p) };
       }
       throw err.notFound('route');
     }
 
+    // ---- Evidence contract records ----
+    if (resource === 'evidence') {
+      if (method === 'POST' && !id) {
+        requirePermission(identity, 'evidence:create');
+        return { status: 201, json: await ctx.repos.evidenceRecords.save(body) };
+      }
+      if (method === 'GET' && !id) {
+        requirePermission(identity, 'evidence:read');
+        if (query.related_type || query.related_id) {
+          if (!query.related_type || !query.related_id) {
+            throw err.validation('related_type and related_id are both required together');
+          }
+          return {
+            status: 200,
+            json: await ctx.repos.evidenceRecords.byRelated(query.related_type, query.related_id),
+          };
+        }
+        return { status: 200, json: await ctx.repos.evidenceRecords.list() };
+      }
+      if (method === 'GET' && id && !action) {
+        requirePermission(identity, 'evidence:read');
+        const record = await ctx.repos.evidenceRecords.byEvidenceId(id);
+        if (!record) throw err.notFound('evidence');
+        return { status: 200, json: record };
+      }
+      throw err.notFound('route');
+    }
+
     // ---- Backlink earning opportunities ----
     if (resource === 'opportunities') {
-      if (method === 'POST' && !id) return { status: 201, json: ctx.opportunities.create(body, { actor }) };
+      if (method === 'POST' && !id) {
+        requirePermission(identity, 'opportunity:create');
+        return { status: 201, json: await ctx.opportunities.create(body, { actor }) };
+      }
       if (method === 'GET' && !id) {
-        return { status: 200, json: ctx.opportunities.list({
-          status: query.status || null, type: query.type || null,
-          minScore: query.min_score ? Number(query.min_score) : null }) };
+        requirePermission(identity, 'opportunity:read');
+        return {
+          status: 200,
+          json: await ctx.opportunities.list({
+            status: query.status || null, type: query.type || null,
+            minScore: query.min_score ? Number(query.min_score) : null,
+          }),
+        };
       }
       if (method === 'POST' && id && action === 'transition') {
-        return { status: 200, json: ctx.opportunities.transition(id, body.to, { actor }) };
+        const to = body.to;
+        const permission = to === 'approved' ? 'opportunity:approve'
+          : to === 'rejected' ? 'opportunity:reject'
+            : 'opportunity:update';
+        requirePermission(identity, permission);
+        return { status: 200, json: await ctx.opportunities.transition(id, to, { actor }) };
       }
       throw err.notFound('route');
     }
 
     // ---- Outreach ----
     if (resource === 'outreach') {
-      if (method === 'POST' && id === 'campaigns') return { status: 201, json: ctx.outreach.createCampaign(body, { actor }) };
-      if (method === 'POST' && id === 'templates') return { status: 201, json: ctx.outreach.createTemplate(body, { actor }) };
+      if (method === 'POST' && id === 'campaigns') {
+        requirePermission(identity, 'outreach:write');
+        return { status: 201, json: await ctx.outreach.createCampaign(body, { actor }) };
+      }
+      if (method === 'POST' && id === 'templates') {
+        requirePermission(identity, 'outreach:write');
+        return { status: 201, json: await ctx.outreach.createTemplate(body, { actor }) };
+      }
       if (method === 'POST' && id === 'messages') {
-        return { status: 201, json: ctx.outreach.draftMessage({
-          campaignId: body.campaign_id, opportunityId: body.opportunity_id,
-          templateId: body.template_id, variables: body.variables || {}, to: body.to }, { actor }) };
+        requirePermission(identity, 'outreach:draft');
+        return {
+          status: 201,
+          json: await ctx.outreach.draftMessage({
+            campaignId: body.campaign_id, opportunityId: body.opportunity_id,
+            templateId: body.template_id, variables: body.variables || {}, to: body.to,
+          }, { actor }),
+        };
       }
       if (method === 'GET' && id === 'messages') {
-        return { status: 200, json: ctx.outreach.listMessages({ status: query.status || null }) };
+        requirePermission(identity, 'outreach:read');
+        return { status: 200, json: await ctx.outreach.listMessages({ status: query.status || null }) };
       }
       if (method === 'POST' && rest[1] === 'messages' && rest[2] && rest[3]) {
         const messageId = rest[2]; const verb = rest[3];
-        if (verb === 'submit') return { status: 200, json: ctx.outreach.submitForApproval(messageId, { actor }) };
-        if (verb === 'approve') return { status: 200, json: ctx.outreach.approveMessage(messageId, { actor }) };
-        if (verb === 'reject') return { status: 200, json: ctx.outreach.rejectMessage(messageId, { actor }) };
-        if (verb === 'send') return { status: 200, json: await ctx.outreach.sendMessage(messageId, { actor }) };
-        if (verb === 'replied') return { status: 200, json: ctx.outreach.markReplied(messageId, { actor }) };
+        if (verb === 'submit') {
+          requirePermission(identity, 'outreach:submit');
+          return { status: 200, json: await ctx.outreach.submitForApproval(messageId, { actor }) };
+        }
+        if (verb === 'approve') {
+          requirePermission(identity, 'outreach:approve');
+          return { status: 200, json: await ctx.outreach.approveMessage(messageId, { actor }) };
+        }
+        if (verb === 'reject') {
+          requirePermission(identity, 'outreach:reject');
+          return { status: 200, json: await ctx.outreach.rejectMessage(messageId, { actor }) };
+        }
+        if (verb === 'send') {
+          requirePermission(identity, 'outreach:send');
+          return { status: 200, json: await ctx.outreach.sendMessage(messageId, { actor }) };
+        }
+        if (verb === 'replied') {
+          requirePermission(identity, 'outreach:update');
+          return { status: 200, json: await ctx.outreach.markReplied(messageId, { actor }) };
+        }
       }
       throw err.notFound('route');
     }
 
     // ---- Backlink monitoring ----
     if (resource === 'backlinks') {
-      if (method === 'POST' && !id) return { status: 201, json: ctx.monitoring.register(body, { actor }) };
-      if (method === 'GET' && !id) return { status: 200, json: ctx.monitoring.list({ status: query.status || null }) };
-      if (method === 'GET' && id === 'summary') return { status: 200, json: ctx.monitoring.summary() };
+      if (method === 'POST' && !id) {
+        requirePermission(identity, 'backlink:register');
+        return { status: 201, json: await ctx.monitoring.register(body, { actor }) };
+      }
+      if (method === 'GET' && !id) {
+        requirePermission(identity, 'backlink:read');
+        return { status: 200, json: await ctx.monitoring.list({ status: query.status || null }) };
+      }
+      if (method === 'GET' && id === 'summary') {
+        requirePermission(identity, 'backlink:read');
+        return { status: 200, json: await ctx.monitoring.summary() };
+      }
       if (method === 'POST' && id && action === 'check') {
+        requirePermission(identity, 'backlink:check');
         return { status: 200, json: await ctx.monitoring.check(id, { actor }) };
       }
       if (method === 'GET' && id && action === 'history') {
-        return { status: 200, json: ctx.monitoring.history(id) };
+        requirePermission(identity, 'backlink:read');
+        return { status: 200, json: await ctx.monitoring.history(id) };
       }
       throw err.notFound('route');
     }
@@ -143,14 +304,48 @@ export function createRouter(platform) {
     // ---- Jobs ----
     if (resource === 'jobs') {
       if (method === 'POST' && id === 'enqueue') {
-        return { status: 201, json: ctx.jobs.enqueue(body.type, body.payload || {},
-          { idempotencyKey: body.idempotency_key, actor }) };
+        requirePermission(identity, 'jobs:manage');
+        return {
+          status: 201,
+          json: await ctx.jobs.enqueue(body.type, body.payload || {},
+            { idempotencyKey: body.idempotency_key, actor }),
+        };
       }
       if (method === 'POST' && id === 'drain') {
+        requirePermission(identity, 'jobs:manage');
         const results = await ctx.jobs.drain(ctx.jobHandlers);
         return { status: 200, json: { processed: results.length } };
       }
-      if (method === 'GET' && !id) return { status: 200, json: ctx.repos.jobs.list() };
+      if (method === 'GET' && !id) {
+        requirePermission(identity, 'jobs:read');
+        return { status: 200, json: await ctx.repos.jobs.list() };
+      }
+      throw err.notFound('route');
+    }
+
+    // ---- Transactional outbox (no worker/sending in PHASE 04) ----
+    if (resource === 'outbox') {
+      if (method === 'POST' && rest[1] === 'events' && rest.length === 2) {
+        requirePermission(identity, 'outbox:enqueue');
+        const result = await ctx.outbox.enqueue({ ...body, actor });
+        return { status: 201, json: result };
+      }
+      if (method === 'GET' && rest[1] === 'events' && rest.length === 2) {
+        requirePermission(identity, 'outbox:read');
+        return { status: 200, json: await ctx.outbox.list({ status: query.status || null }) };
+      }
+      if (method === 'GET' && rest[1] === 'events' && rest[2] && !rest[3]) {
+        requirePermission(identity, 'outbox:read');
+        const event = await ctx.outbox.byId(rest[2]);
+        if (!event) throw err.notFound('outbox event');
+        return { status: 200, json: event };
+      }
+      if (method === 'GET' && rest[1] === 'events' && rest[2] && rest[3] === 'history' && rest.length === 4) {
+        requirePermission(identity, 'outbox:read');
+        const event = await ctx.outbox.byId(rest[2]);
+        if (!event) throw err.notFound('outbox event');
+        return { status: 200, json: await ctx.outbox.history(rest[2]) };
+      }
       throw err.notFound('route');
     }
 
