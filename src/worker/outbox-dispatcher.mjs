@@ -15,6 +15,10 @@ export function createOutboxDispatcher({
   handlers = {}, leaseMs = config.jobLeaseMs ?? 60_000,
 } = {}) {
   const registry = new Map();
+  // No external provider may run in PHASE 05, even if credentials or a
+  // leftover feature flag are present. Enable this only in the integration
+  // phase after its contract and acceptance gates are approved.
+  const externalIntegrationsEnabled = false;
 
   function normalizeHandler(definition) {
     if (typeof definition === 'function') {
@@ -34,7 +38,7 @@ export function createOutboxDispatcher({
   // set AND credentials exist. In PHASE 05 no external call is made.
   const builtins = {
     'brightai.research_article.publish': {
-      enabled: () => Boolean(config.brightAiPublishEnabled
+      enabled: () => Boolean(externalIntegrationsEnabled && config.brightAiPublishEnabled
         && config.brightAiBaseUrl && config.brightAiApiKey),
       async handle(event, ctx) {
         const article = await ctx.repos.articles.byId(event.payload.article_id);
@@ -45,7 +49,7 @@ export function createOutboxDispatcher({
       },
     },
     'brightai.backlink.won': {
-      enabled: () => Boolean(config.brightAiPublishEnabled
+      enabled: () => Boolean(externalIntegrationsEnabled && config.brightAiPublishEnabled
         && config.brightAiBaseUrl && config.brightAiApiKey),
       async handle(event, ctx) {
         const backlink = await ctx.monitoring.byId(event.payload.backlink_id);

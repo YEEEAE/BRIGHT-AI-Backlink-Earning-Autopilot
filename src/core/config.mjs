@@ -67,7 +67,6 @@ export function loadConfig(env = process.env) {
     // Scheduler (P05-05): UTC periods, configurable intervals.
     schedulerEnabled: env.AUTOPILOT_SCHEDULER_ENABLED !== 'false',
     schedulerIntervalMs: Math.max(1000, Number(env.AUTOPILOT_SCHEDULER_INTERVAL_MS || 60_000)),
-    schedulerMonthlyRefreshDay: Math.min(28, Math.max(1, Number(env.AUTOPILOT_SCHEDULER_MONTHLY_DAY || 1))),
     schedulerSourceRevalidateDays: Math.max(1, Number(env.AUTOPILOT_SCHEDULER_REVALIDATE_DAYS || 30)),
     port: Number(env.PORT || 8787),
   };

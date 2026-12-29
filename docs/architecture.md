@@ -39,7 +39,7 @@ config flag + injected sender adapter).
 
 ## Schema, migrations, RBAC, outbox, evidence
 
-- Migrations (`migrations/0001`–`0004`) are immutable once applied. The engine
+- Migrations (`migrations/0001`–`0005`) are immutable once applied. The engine
   (`src/core/db/migration-engine.mjs`) tracks `version`, `name`, `checksum`,
   `applied_at`, `applied_by` in `schema_migrations`, refuses a changed
   checksum, refuses missing registry files, refuses ordering gaps, applies
@@ -73,8 +73,44 @@ config flag + injected sender adapter).
   operation via the shared transaction; idempotency keys are unique per tenant
   and reusing a key with a different payload is refused. Lifecycle
   `pending -> processing -> completed` with lease reclaim, exponential
-  backoff retry and dead-letter. No network send/publish happens in PHASE 04;
-  the worker is PHASE 05.
+  backoff retry and dead-letter. External providers remain disabled in PHASE
+  05, regardless of local credentials or the legacy feature flag.
+
+## Worker, scheduler and rate limits (PHASE 05)
+
+`src/worker/main.mjs` runs the job worker, outbox dispatcher and optional
+scheduler as separate loops in one worker process. Production operation
+requires PostgreSQL; the in-memory adapter is rejected unless explicitly
+enabled for an ephemeral demo. Job claims use an adapter-level atomic claim
+(`FOR UPDATE SKIP LOCKED` on PostgreSQL), and handler writes plus lease-fenced
+completion share one tenant transaction. Leases are renewed while handlers
+run; completion and failure require the worker id, attempt number and an
+unexpired lease. Retries are classified and use exponential backoff with
+jitter, with a bounded attempt count and dead-letter state.
+
+The scheduler uses UTC month and day buckets, scans active tenants only, and
+deduplicates through tenant-scoped unique idempotency keys. Source revalidation
+remains scheduled. Article-level `monthly_refresh` scheduling is disabled
+because no article-specific refresh operation is defined; legacy queued jobs
+fail permanently with `MONTHLY_REFRESH_UNIMPLEMENTED` rather than claiming
+success or enqueueing another batch.
+
+The outbox dispatcher claims only event types whose integration is enabled.
+All built-in external integration types are hard-disabled in this phase, so
+credentials and a feature flag cannot cause a network side effect. Events stay
+pending until a separately accepted integration phase.
+
+Rate-limit buckets are shared through the storage adapter and keyed by a
+hash. `X-Forwarded-For` is ignored unless the direct socket peer is in
+`AUTOPILOT_TRUSTED_PROXIES`; old buckets are cleaned on a best-effort basis.
+Worker, scheduler and rate-limit settings are listed in `.env.example`.
+
+## Verification boundary
+
+Local unit and isolated PostgreSQL integration runs are evidence for the
+tested source revision only. They do not prove that GitHub Actions completed,
+that production is configured, or that the system is released. Phase closure
+records track those distinctions.
 
 Production path (not deployed here): decide hosting, provision roles out of
 band, apply migrations to a dedicated database with the migrator role, set

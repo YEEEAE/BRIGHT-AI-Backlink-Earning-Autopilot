@@ -46,11 +46,15 @@ export function createJobHandlers(services) {
       actor: actorOf(p), slug: p.slug || null,
     })),
 
-    monthly_refresh: guarded('monthly_refresh', async (p) => refresh.scheduleMonthlyRefresh({
-      actor: actorOf(p),
-      period: p.period || new Date().toISOString().slice(0, 7),
-      includeSourceRevalidate: false,
-    })),
+    // Article-level refresh semantics are not defined yet. Do not turn a job
+    // for one article into another batch of monthly jobs; preserve it as an
+    // explicit terminal error until the intended operation is implemented.
+    monthly_refresh: guarded('monthly_refresh', async (p) => {
+      throw new PermanentJobError(
+        `monthly refresh is not implemented for article ${p.article_id || 'unknown'}`,
+        { code: 'MONTHLY_REFRESH_UNIMPLEMENTED', category: 'unsupported_operation' },
+      );
+    }),
 
     source_revalidate: guarded('source_revalidate', async (p) => {
       // Revalidation fetches the source again (read-only) with the hardened

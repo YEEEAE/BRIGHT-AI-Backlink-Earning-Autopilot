@@ -90,7 +90,7 @@ export function createPlatform({
     const verification = createVerificationService({ repos, fetcher });
     const articles = createArticleService({ repos, config });
     const jobs = createJobService({ repos, config, now });
-    const refresh = createRefreshService({ repos, fetcher, jobs, verification });
+    const refresh = createRefreshService({ repos, fetcher, verification });
     const opportunities = createOpportunityService({ store: scoped, audit });
     const outreach = createOutreachService({ store: scoped, config, audit, sender, opportunities });
     const monitoring = createMonitoringService({ store: scoped, fetcher, audit });

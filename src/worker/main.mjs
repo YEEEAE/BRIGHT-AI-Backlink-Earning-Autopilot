@@ -69,7 +69,6 @@ const scheduler = config.schedulerEnabled
     logger,
     intervalMs: config.schedulerIntervalMs,
     heartbeatMs: config.workerHeartbeatMs,
-    monthlyDay: config.schedulerMonthlyRefreshDay,
     sourceRevalidateDays: config.schedulerSourceRevalidateDays,
     shutdownTimeoutMs: config.workerShutdownTimeoutMs,
     criticalErrorThreshold: config.workerCriticalErrorThreshold,

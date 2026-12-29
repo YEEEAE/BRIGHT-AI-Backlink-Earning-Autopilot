@@ -1,32 +1,10 @@
-// Monthly refresh (spec §11): revalidate sources, flag changed/unavailable
-// statistics, propose article updates. Never auto-publishes; canonicals stay.
+// Source revalidation: detect changed/unavailable evidence and flag affected
+// statistics/articles for review. Article-level monthly refresh is disabled
+// until its intended operation is defined. Never auto-publishes.
 import { fingerprint } from '../core/store.mjs';
 import { numberAppearsInText } from './extraction.mjs';
 
-export function createRefreshService({ repos, fetcher, jobs, verification }) {
-  async function scheduleMonthlyRefresh({
-    actor, period = new Date().toISOString().slice(0, 7), includeSourceRevalidate = true,
-  } = {}) {
-    const enqueued = [];
-    const articles = await repos.articles.list();
-    for (const article of articles.filter((a) => a.publication_status === 'published')) {
-      const { job } = await jobs.enqueue('monthly_refresh',
-        { schema_version: 1, article_id: article.id, period },
-        { idempotencyKey: `monthly_refresh:${article.id}:${period}`, actor });
-      enqueued.push(job);
-    }
-    if (includeSourceRevalidate) {
-      const sources = await repos.sources.list();
-      for (const source of sources) {
-        const { job } = await jobs.enqueue('source_revalidate',
-          { schema_version: 1, source_id: source.id, period },
-          { idempotencyKey: `source_revalidate:${source.id}:${period}`, actor });
-        enqueued.push(job);
-      }
-    }
-    return enqueued;
-  }
-
+export function createRefreshService({ repos, fetcher, verification }) {
   async function revalidateSource(sourceId, { actor = 'refresh' } = {}) {
     const source = await repos.sources.byId(sourceId);
     if (!source) return { source_id: sourceId, outcome: 'missing' };
@@ -85,5 +63,5 @@ export function createRefreshService({ repos, fetcher, jobs, verification }) {
     };
   }
 
-  return { scheduleMonthlyRefresh, revalidateSource };
+  return { revalidateSource };
 }

@@ -13,6 +13,9 @@ import { TENANT_TABLES } from '../src/core/store.mjs';
 import { assertIsolatedTestDatabase } from '../src/core/db/migration-engine.mjs';
 import { assertEvidenceIntegrity, numericEvidenceValue } from '../src/core/evidence.mjs';
 import { hashApiKey } from '../src/core/rbac.mjs';
+import { createWorker } from '../src/worker/worker.mjs';
+import { createScheduler } from '../src/worker/scheduler.mjs';
+import { createRateLimiter } from '../src/core/rate-limit.mjs';
 import {
   testEngine, seedTopicAndSource, approvedStatistic, fakeFetch, SOURCE_TEXT,
 } from './helpers.mjs';
@@ -539,4 +542,127 @@ test('PG-14 evidence/outbox rows are tenant-scoped at the database level', { ski
   });
   assert.notEqual(evtB.id, evtA.id);
   assert.equal(evtB.tenant_id, b.tenant.id);
+});
+
+test('PG-15 concurrent workers claim one job once; expired lease is reclaimed and stale completion is refused', { skip }, async (t) => {
+  const a = await pgEngine(t, { name: 'Concurrent Job Tenant' });
+  const b = await a.platform.tenant(a.tenant.id);
+  const { job } = await a.jobs.enqueue('verify', { statistic_id: `synthetic-${tag()}` }, {
+    idempotencyKey: `pg-worker-${tag()}`,
+  });
+  const claims = await Promise.all([
+    a.jobs.claim('pg-worker-a', { leaseMs: 100 }),
+    b.jobs.claim('pg-worker-b', { leaseMs: 100 }),
+  ]);
+  assert.equal(claims.filter(Boolean).length, 1);
+  const first = claims.find(Boolean);
+  assert.equal(first.id, job.id);
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  const reclaimed = await b.jobs.claim('pg-worker-reclaimed', { leaseMs: 1000 });
+  assert.equal(reclaimed.id, job.id);
+  assert.equal(reclaimed.attempts, first.attempts + 1);
+  await assert.rejects(() => a.jobs.complete(job.id, first.locked_by, { attempt: first.attempts }), /lease/);
+  assert.equal((await b.repos.jobs.byId(job.id)).locked_by, 'pg-worker-reclaimed');
+});
+
+test('PG-16 concurrent outbox enqueue deduplicates and concurrent claim has one owner', { skip }, async (t) => {
+  const a = await pgEngine(t, { name: 'Concurrent Outbox Tenant' });
+  const b = await a.platform.tenant(a.tenant.id);
+  const idempotencyKey = `pg-outbox-${tag()}`;
+  const payload = { synthetic_fixture: true, sequence: 1 };
+  const enqueued = await Promise.all(Array.from({ length: 6 }, () => a.outbox.enqueue({
+    event_type: 'test.pg_concurrency', aggregate_type: 'test', aggregate_id: 'synthetic',
+    idempotency_key: idempotencyKey, payload, actor: 'pg-test',
+  })));
+  assert.equal(new Set(enqueued.map((row) => row.event.id)).size, 1);
+  assert.equal(enqueued.filter((row) => !row.deduplicated).length, 1);
+  const claims = await Promise.all([
+    a.outbox.claim('pg-outbox-a', { eventTypes: ['test.pg_concurrency'], leaseMs: 1000 }),
+    b.outbox.claim('pg-outbox-b', { eventTypes: ['test.pg_concurrency'], leaseMs: 1000 }),
+  ]);
+  assert.equal(claims.filter(Boolean).length, 1);
+  assert.equal(claims.find(Boolean).id, enqueued[0].event.id);
+});
+
+test('PG-17 worker renews its lease while the handler is running', { skip }, async (t) => {
+  const ctx = await pgEngine(t, { name: 'Worker Renewal Tenant' });
+  const { job } = await ctx.jobs.enqueue('verify', { statistic_id: `synthetic-${tag()}` }, {
+    idempotencyKey: `pg-worker-renew-${tag()}`,
+  });
+  const worker = createWorker({
+    platform: ctx.platform, workerId: 'pg-renew-worker', leaseMs: 150, pollMs: 1000,
+    handlers: { verify: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 320));
+      return { ok: true };
+    } },
+  });
+  const claimed = await ctx.jobs.claim('pg-renew-worker', { leaseMs: 150 });
+  const result = await worker.processJob(ctx, claimed);
+  assert.equal(result.status, 'done');
+  assert.equal((await ctx.repos.jobs.byId(job.id)).status, 'done');
+});
+
+test('PG-18 handler writes roll back when another worker takes the expired lease', { skip }, async (t) => {
+  const ctx = await pgEngine(t, { name: 'Worker Fencing Tenant' });
+  const concurrentCtx = await ctx.platform.tenant(ctx.tenant.id);
+  const slug = `rollback-${tag()}`;
+  const { job } = await ctx.jobs.enqueue('verify', { statistic_id: `synthetic-${tag()}` }, {
+    idempotencyKey: `pg-worker-fence-${tag()}`,
+  });
+  const claimed = await ctx.jobs.claim('pg-stale-worker', { leaseMs: 10_000 });
+  const worker = createWorker({
+    platform: ctx.platform, workerId: 'pg-stale-worker', leaseMs: 10_000,
+    handlers: { verify: async (_payload, _job, txCtx) => {
+      await txCtx.store.insert('research_topics', {
+        title: 'rollback fixture', slug, description: '', language: 'en',
+      });
+      await concurrentCtx.store.update('research_jobs', job.id, {
+        lease_expires_at: new Date(Date.now() - 1000).toISOString(),
+      });
+      const reclaimed = await concurrentCtx.jobs.claim('pg-lease-reclaimer', { leaseMs: 10_000 });
+      assert.equal(reclaimed.id, job.id);
+    } },
+  });
+  const result = await worker.processJob(ctx, claimed);
+  assert.equal(result.status, 'lease_lost');
+  assert.equal((await concurrentCtx.store.select('research_topics', { where: [['slug', 'eq', slug]] })).length, 0);
+  assert.equal((await concurrentCtx.repos.jobs.byId(job.id)).locked_by, 'pg-lease-reclaimer');
+});
+
+test('PG-19 concurrent rate-limit increments enforce one shared PostgreSQL bucket', { skip }, async (t) => {
+  const ctx = await pgEngine(t, { name: 'Rate Limit Tenant' });
+  const limiter = createRateLimiter({
+    adapter: ctx.platform.adapter, windowMs: 60_000,
+    limits: { public: 5, tenant: 5, actor: 5 }, cleanupIntervalMs: 60_000,
+  });
+  const testIp = `pg-rate-${tag()}`;
+  const results = await Promise.all(Array.from({ length: 24 }, async () => {
+    try { await limiter.checkPublic({ ip: testIp }); return 'allowed'; }
+    catch (error) { assert.equal(error.code, 'RATE_LIMITED'); return 'limited'; }
+  }));
+  assert.equal(results.filter((row) => row === 'allowed').length, 5);
+  assert.equal(results.filter((row) => row === 'limited').length, 19);
+});
+
+test('PG-20 independent schedulers deduplicate source jobs and ignore inactive tenants', { skip }, async (t) => {
+  const ctx = await pgEngine(t, { name: 'Scheduler Concurrency Tenant' });
+  const { source } = await seedTopicAndSource(ctx);
+  const inactive = await ctx.platform.createTenant({ name: 'Inactive PG tenant', slug: `pg-inactive-${tag()}` });
+  await ctx.platform.adapter.update('tenants', inactive.id, { status: 'suspended' });
+  const now = () => new Date('2027-01-01T00:00:00.000Z');
+  const testPlatform = {
+    adapter: ctx.platform.adapter,
+    listTenants: async () => [ctx.tenant],
+    tenant: (id) => ctx.platform.tenant(id),
+  };
+  const a = createScheduler({ platform: testPlatform, schedulerId: 'pg-scheduler-a', now });
+  const b = createScheduler({ platform: testPlatform, schedulerId: 'pg-scheduler-b', now });
+  const results = await Promise.all([a.runOnce(), b.runOnce()]);
+  assert.equal(results.reduce((sum, result) => sum + result.enqueued, 0), 1);
+  assert.equal(results.reduce((sum, result) => sum + result.deduplicated, 0), 1);
+  const jobs = await ctx.repos.jobs.list();
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].job_type, 'source_revalidate');
+  assert.equal(jobs[0].payload.source_id, source.id);
+  assert.ok(!jobs.some((row) => row.tenant_id === inactive.id));
 });

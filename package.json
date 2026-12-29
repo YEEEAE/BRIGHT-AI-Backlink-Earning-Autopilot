@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node src/api/server.mjs",
     "worker": "node src/worker/main.mjs",
+    "test:unit": "node --test test/earning.test.mjs test/evidence-contract.test.mjs test/fetcher-security.test.mjs test/integrity.test.mjs test/jobs-schema.test.mjs test/p04-contracts.test.mjs test/pipeline.test.mjs test/rate-limit.test.mjs test/scheduler.test.mjs test/security.test.mjs test/worker.test.mjs test/outbox-dispatcher.test.mjs",
     "test": "node --test test/*.test.mjs",
     "check": "node --check src/platform.mjs && node --check src/api/server.mjs && node --check src/worker/main.mjs && node --test test/*.test.mjs"
   },

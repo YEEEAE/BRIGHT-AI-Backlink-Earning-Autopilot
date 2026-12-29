@@ -12,14 +12,14 @@ dependency on BRIGHT AI internal paths or code: integration with BRIGHT AI
 
 | Module | Capability |
 |---|---|
-| **Research Discovery** | Source registry allowlist, SSRF-hardened fetching, fingerprint dedup, deterministic statistic-candidate detection (Arabic digits supported), optional AI extraction (provider-agnostic, structured output, grounding against prompt injection, disabled until a model is approved), three-layer fact verification (source / number / context), explainable source-reliability factors, article generation from APPROVED statistics only with a citation per number, SEO metadata (canonical, Open Graph, JSON-LD Article/Dataset/Breadcrumb), monthly refresh proposals with stable canonicals. |
+| **Research Discovery** | Source registry allowlist, SSRF-hardened fetching, fingerprint dedup, deterministic statistic-candidate detection (Arabic digits supported), optional AI extraction (provider-agnostic, structured output, grounding against prompt injection, disabled until a model is approved), three-layer fact verification (source / number / context), explainable source-reliability factors, article generation from APPROVED statistics only with a citation per number, SEO metadata (canonical, Open Graph, JSON-LD Article/Dataset/Breadcrumb). Source revalidation is scheduled; article-level monthly refresh is disabled until its operation is defined. |
 | **Backlink Earning** | Natural-link opportunities (directories, resource pages, guest articles, Digital PR, unlinked mentions, broken links, partnerships, community) with explainable scoring from operator-supplied signals only — missing signals score 0 and are named, never invented. Paid links, reciprocal exchanges, PBN/link-farm/spam networks are hard-rejected by policy. Lifecycle: `discovered → qualified → approved → in_outreach → won/lost`, with a human approval gate. |
 | **Outreach Management** | Campaigns, templates with strict variable rendering, drafts, per-message human approval. Sending requires ALL of: approved opportunity, approved message, `AUTOPILOT_OUTREACH_SENDING_ENABLED=true`, and a sender adapter wired in code (none ships enabled). Drafting never sends. |
 | **Backlink Monitoring** | Register acquired links; checks verify the link is live on the source page, classify `rel` (dofollow / nofollow / sponsored / ugc), capture anchor text, and detect loss or change between append-only checks. |
-| **Jobs** | Idempotency keys, lease locking, retry with backoff, dead-letter. Handlers for discovery, ingestion, extraction, verification, article generation, monthly refresh, source revalidation, backlink checks. |
+| **Jobs** | Separate worker process, atomic claims, leases and renewal, attempt fencing, retry with jitter, dead-letter, tenant-scoped transactions, heartbeat/readiness and graceful shutdown. Article monthly refresh is intentionally disabled; source revalidation stays scheduled. |
 | **Multi-tenancy** | Every tenant-owned row carries `tenant_id`; services are bound to a tenant-scoped async store that refuses cross-tenant reads, writes and references. PostgreSQL adapter uses a connection pool, transaction-local `app.tenant_id` context, composite `(id, tenant_id)` foreign keys and `FORCE ROW LEVEL SECURITY`. |
 | **RBAC** | Tenant-bound actors (`operator`, `reviewer`) with separated permission sets; API keys stored as SHA-256 hashes only, returned once, never logged. Platform-admin token only guards provisioning. |
-| **Transactional outbox** | Idempotent events enqueued in the same transaction as the originating write, lease claiming, exponential backoff retry, dead-letter, append-only history. No external send/publish worker yet (PHASE 05). |
+| **Transactional outbox** | Idempotent events enqueued in the same transaction as the originating write, lease claiming/renewal, exponential backoff retry, dead-letter, append-only history. External providers remain disabled in PHASE 05 even if credentials or a flag are present. |
 | **Evidence contract** | `evidence_records` persists `evidence/1.0.0` fields with integrity digest re-verified on read; `MISSING` is explicit and never becomes zero. |
 
 ## Requirements
@@ -27,7 +27,7 @@ dependency on BRIGHT AI internal paths or code: integration with BRIGHT AI
 - Node.js ≥ 22. Runtime dependency: `pg` only (no ORM).
 - PostgreSQL when `AUTOPILOT_DATABASE_URL` is set (application role: non-owner,
   `NOBYPASSRLS`). Without it, the in-memory test adapter is used (not durable).
-  Migrations live in `migrations/0001`–`0004`; role setup is
+  Migrations live in `migrations/0001`–`0005`; role setup is
   `scripts/db/roles.sql`.
 
 ## Run locally
@@ -35,6 +35,7 @@ dependency on BRIGHT AI internal paths or code: integration with BRIGHT AI
 ```bash
 cp .env.example .env   # set AUTOPILOT_OPERATOR_TOKEN at minimum
 npm test               # unit/contract/security/tenancy tests (PG tests skip if no test DB)
+npm run test:unit      # unit/contract/security/worker/scheduler/outbox/rate-limit tests
 npm run check          # syntax + full test suite
 npm start              # http://127.0.0.1:8787
 ```
@@ -131,14 +132,19 @@ test/            node --test suites (synthetic fixtures; PG integration when
 docs/            architecture + integration notes
 ```
 
-## Status / not yet built
+## Status / current phase
 
-- PostgreSQL adapter, RLS, RBAC, migration management, evidence persistence and
-  transactional outbox are implemented and verified locally on an isolated
-  PostgreSQL test database. They are **not deployed**: no hosting decision,
-  no production database, no external mutations.
-- No outbox worker (PHASE 05) and no cron/scheduler process; jobs drain on
-  demand or via your scheduler.
+- PostgreSQL adapter, RLS, RBAC, migration management, evidence persistence,
+  worker, scheduler and outbox dispatcher have local unit and isolated
+  PostgreSQL integration coverage. They are **not deployed**.
+- `monthly_refresh` is disabled until an article-specific operation exists;
+  source revalidation remains scheduled. External publication is disabled in
+  PHASE 05 even when integration credentials or the feature flag are present.
+- PHASE 04/05 closure is conditional on the updated GitHub Actions workflow
+  completing successfully on the authorized repository revision. See
+  `docs/PHASE-04-CLOSURE.md` and `docs/PHASE-05-CLOSURE.md` for current evidence.
+- PHASE 06 has not started because its required stabilization gate has not
+  been proven by GitHub Actions.
 - No sender adapter (email provider) wired; outreach cannot send until one is
   implemented and enabled.
 - No admin frontend, billing, or end-user auth UI (platform-admin provisioning

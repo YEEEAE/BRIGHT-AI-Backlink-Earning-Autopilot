@@ -37,7 +37,6 @@ export function createScheduler({
   logger = null,
   intervalMs = 60_000,
   heartbeatMs = 10_000,
-  monthlyDay = 1,
   sourceRevalidateDays = 30,
   shutdownTimeoutMs = 15_000,
   criticalErrorThreshold = 5,
@@ -111,21 +110,8 @@ export function createScheduler({
       else enqueuedJobs.push(job.id);
     };
 
-    if (context.day >= monthlyDay) {
-      const articles = await tenantCtx.repos.articles.list();
-      for (const article of articles.filter((a) => a.publication_status === 'published')) {
-        const { job, deduplicated: dedup } = await tenantCtx.jobs.enqueue(
-          'monthly_refresh',
-          { schema_version: 1, article_id: article.id, period: context.period },
-          {
-            idempotencyKey: `monthly_refresh:${article.id}:${context.period}`,
-            actor,
-          },
-        );
-        record(job, dedup);
-      }
-    }
-
+    // Article refresh is intentionally not scheduled until its article-level
+    // operation is defined. Source revalidation remains available.
     const sources = await tenantCtx.repos.sources.list();
     for (const source of sources) {
       const key = sourceRevalidateKey(source.id, t, sourceRevalidateDays);
@@ -141,10 +127,7 @@ export function createScheduler({
 
   async function runOnce() {
     const t = now();
-    const context = {
-      period: utcPeriodKey(t),
-      day: utcDayOfMonth(t),
-    };
+    const context = { period: utcPeriodKey(t) };
     const all = await platform.listTenants();
     const tenants = all.filter((tenant) => tenant.status === 'active');
     const summary = {

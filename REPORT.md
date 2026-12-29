@@ -1,76 +1,38 @@
-# تقرير البناء — BRIGHT-AI-B acklink-Earning-Autopilot
+# BRIGHT AI Backlink Earning Autopilot — Phase 05.1 Report
 
-تاريخ البناء: 2026-12-29. بناء محلي فقط في
-`~/workspace/BRIGHT-AI-Backlink-Earning-Autopilot/`.
-لم يُنشأ مستودع GitHub ولم يُرفع شيء؛ إنشاء المستودع والرفع خطوة لاحقة
-بموافقة المالك. Git مهيأ محلياً مع commit أولي محلي فقط.
+## Executive decision
 
-## ما بُني
+**CONDITIONAL / BLOCKED AT GATE A.** Local P04/P05 implementation and database-backed tests pass. The required GitHub Actions verification has not passed for the updated workflow, so PHASE 06 did not start.
 
-منتج مستقل (Node ≥22، صفر تبعيات تشغيل) منقولاً من محرك الأبحاث المحلي
-(`~/workspace/bright-ai-research-engine/`) ومطوَّراً:
+## Baseline
 
-- **Research Discovery** (`src/research/`): سجل مصادر بقائمة سماح، جلب محصّن
-  ضد SSRF، إزالة تكرار بالبصمة، كشف مرشحين حتمي، استخراج AI اختياري
-  provider-agnostic معطّل حتى اعتماد نموذج ومحصّن ضد prompt injection،
-  تحقق ثلاثي، موثوقية مفسّرة، مقالات من المعتمد فقط باقتباس لكل رقم،
-  SEO/JSON-LD، تحديث شهري، مهام idempotent بـlease/dead-letter.
-- **Backlink Earning** (`src/modules/opportunities.mjs`): فرص طبيعية
-  (أدلة/موارد/مقالات ضيف/Digital PR/ذكر غير مربوط/رابط مكسور/شراكات/مجتمع)
-  بتقييم مفسّر من إشارات المشغّل فقط؛ الروابط المدفوعة والتبادل وPBN/link
-  farm/سبام مرفوضة بالسياسة تلقائياً؛ دورة حياة ببوابة موافقة بشرية.
-- **Outreach Management** (`src/modules/outreach.mjs`): حملات وقوالب
-  ومسودات وموافقة بشرية لكل رسالة؛ الإرسال يتطلب فرصة معتمدة + رسالة
-  معتمدة + علم إعداد + محول إرسال محقون (لا محول مفعّل افتراضياً).
-- **Backlink Monitoring** (`src/modules/monitoring.mjs`): فحص حيوية الرابط،
-  تصنيف rel (dofollow/nofollow/sponsored/ugc)، نص الرابط، كشف الفقدان
-  والتغيّر بسجل فحوص append-only.
-- **تكامل BRIGHT AI** (`src/modules/brightai-client.mjs`): API مستقلة فقط
-  (base URL + مفتاح من env)، معطّلة fail-closed دون إعداد، idempotency على
-  الكتابة، المفتاح لا يظهر في السجلات أو الأخطاء. لا اعتماد على مسارات
-  BRIGHT AI الداخلية؛ العلامة والروابط الداخلية إعدادات مستأجر.
-- **Multi-tenant**: `tenant_id` في كل جدول ونموذج واستعلام عبر scoped store
-  يرفض العبور بين المستأجرين؛ migrations PostgreSQL ‏(0001–0003) مع RLS.
-- **API + خادم محلي** (`src/api/`): توكن مشغّل + ترويسة مستأجر، rate limit.
-- README شامل، `.env.example` بلا أسرار، `docs/`، وGitHub Actions
-  (`.github/workflows/ci.yml`: فحص صياغة + اختبارات + كشف أنماط أسرار).
+- Branch: `main`
+- Local and latest observed remote commit: `85000d96466ce901e34eccf85e299bb8b0624839`
+- Working tree was clean before this task.
+- CI run 13 for that commit reported `failure`; the available connector returned no step details and the log endpoint returned 404. Failure cause is unknown.
+- Local tests used Node 24.20.0. CI is configured for Node 22.
 
-## نتائج الاختبارات الفعلية
+## Changes
 
-- `npm test`: **37/37 ناجحة، 0 فشل** (وحدة وتكامل وأمن وسلامة بيانات
-  وعزل مستأجرين وفرص/تواصل/مراقبة/عميل BRIGHT AI/API/مهام).
-- فحص صياغة كل ملفات `.mjs`: ناجح.
-- تشغيل خادم فعلي محلياً: `GET /api/health` ردّ ok مع
-  `bright_ai_integration_enabled:false`، وإنشاء مستأجر عبر API نجح.
-- كل بيانات الاختبار اصطناعية على نطاقات example موسومة؛ لم يُخترع رقم
-  أو رابط أو نتيجة تكامل، ولم يُرسل أي بريد، ولم تُجلب مواقع حقيقية
-  (fetch محقون في الاختبارات).
+- Added independent worker, scheduler, outbox-dispatcher and rate-limit test files.
+- Added PostgreSQL concurrency coverage for workers, leases/fencing/rollback, outbox enqueue/claim, rate limits and independent schedulers.
+- Disabled article monthly-refresh scheduling until an article-specific refresh operation is implemented. Source revalidation remains active.
+- Hard-disabled built-in external integrations during PHASE 05, regardless of credentials or the existing flag.
+- Expanded GitHub Actions with an isolated PostgreSQL service/database, separate migrator/app roles, unit and integration test steps, secret scan and test-result artifacts.
+- Updated README, architecture, environment example and P04/P05 closure/test-result documents.
 
-## تكاملات تحتاج إعداداً (غير مفعّلة، غير مفترض عملها)
+## Verification
 
-1. **BRIGHT AI API**: تنفيذ/اعتماد endpoints ‏(`/health`, `/products`,
-   `/research/articles`, `/backlinks/won`) في جهة BRIGHT AI ثم ضبط
-   `BRIGHT_AI_API_BASE_URL` + `BRIGHT_AI_API_KEY` واختبارها فعلياً.
-2. **محول إرسال بريد** للتواصل + `AUTOPILOT_OUTREACH_SENDING_ENABLED=true`.
-3. **نموذج AI** للاستخراج + علما التفعيل والاعتماد.
-4. **PostgreSQL**: محول `pg` خلف واجهات المستودعات وتطبيق migrations على
-   قاعدة مخصصة (لم تُطبق في أي مكان).
-5. **مجدول** لتشغيل المهام/التحديث الشهري وفحوص الروابط دورياً.
-6. إنشاء مستودع GitHub ‏`BRIGHT-AI-Backlink-Earning-Autopilot` (Private)
-   والرفع — بموافقة المالك.
+- Unit/contract/security/component tests: **94 PASS / 0 FAIL / 0 SKIP**.
+- PostgreSQL integration tests on isolated `autopilot_p05_test`, migrations applied with `autopilot_migrator`, tests run as non-owner `autopilot_app`: **20 PASS / 0 FAIL / 0 SKIP**.
+- Combined local result: **114 PASS / 0 FAIL / 0 SKIP**.
+- No production database or external provider was used.
 
-## ما لم يكتمل
+## Phase status
 
-- لا واجهة إدارة Frontend، لا فوترة، لا مصادقة مستخدمين نهائيين (توكن مشغّل فقط).
-- المخزن ذاكرة محلية فقط؛ لا اختبار على PostgreSQL حقيقي ولا RLS فعلي.
-- لا PDF parsing؛ كشف المرشحين الحتمي للنسب المئوية أساساً.
-- لا اكتشاف آلي لفرص من الويب بعد (إدخال فرص عبر API)؛ لا مقاييس طرف ثالث
-  (authority/traffic) مدمجة — إشارات يدخلها المشغّل فقط.
+- P04: **PARTIAL** — local PostgreSQL acceptance passes; GitHub Actions gate is unverified.
+- P05: **PARTIAL** — local worker/scheduler/outbox/rate-limit acceptance passes; GitHub Actions gate is unverified.
+- P06: **NOT STARTED / BLOCKED** — Gate A requires successful GitHub Actions execution on the updated workflow.
+- Completion estimate: **not estimated**; P06 is unimplemented and the acceptance gate remains open.
 
-## تأكيد عدم المساس بالأصل
-
-مستودع `YEEEAE/BRIGHTAI` لم يُلمس إطلاقاً (لا قراءة حتى في هذه المهمة، ولا
-commit ولا push ولا حذف ولا نقل). محرك الأبحاث المحلي
-`~/workspace/bright-ai-research-engine/` بقي كما هو: 32 ملفاً، آخر تعديل
-فيه قبل بدء هذه المهمة؛ نُسخت مكوناته ذات الصلة فقط دون حذف أو تعديل.
-لا أسرار ولا بيانات عملاء ولا بيانات إنتاج في المنتج الجديد.
+No commit, push, deployment, provider activation, email, publication, or paid action was performed.
