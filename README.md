@@ -13,7 +13,7 @@ dependency on BRIGHT AI internal paths or code: integration with BRIGHT AI
 | Module | Capability |
 |---|---|
 | **Research Discovery** | Source registry allowlist, SSRF-hardened fetching, fingerprint dedup, deterministic statistic-candidate detection (Arabic digits supported), optional AI extraction (provider-agnostic, structured output, grounding against prompt injection, disabled until a model is approved), three-layer fact verification (source / number / context), explainable source-reliability factors, article generation from APPROVED statistics only with a citation per number, SEO metadata (canonical, Open Graph, JSON-LD Article/Dataset/Breadcrumb). Source revalidation is scheduled; article-level monthly refresh is disabled until its operation is defined. |
-| **Backlink Earning** | Natural-link opportunities (directories, resource pages, guest articles, Digital PR, unlinked mentions, broken links, partnerships, community) with explainable scoring from operator-supplied signals only — missing signals score 0 and are named, never invented. Paid links, reciprocal exchanges, PBN/link-farm/spam networks are hard-rejected by policy. Lifecycle: `discovered → qualified → approved → in_outreach → won/lost`, with a human approval gate. |
+| **Backlink Earning (P07 partial)** | Versioned nine-factor Opportunity Scoring V2 uses explicit provenance, freshness, weighted evidence coverage, missing-data reasons and hard vetoes. Discovery candidates remain separate until reviewer-approved and explicitly promoted. Approval requires a veto-free result with at least 60% coverage; score or evidence changes invalidate prior approval. P07 still requires PostgreSQL integration evidence and green official CI before acceptance. |
 | **Outreach Management** | Campaigns, templates with strict variable rendering, drafts, per-message human approval. Sending requires ALL of: approved opportunity, approved message, `AUTOPILOT_OUTREACH_SENDING_ENABLED=true`, and a sender adapter wired in code (none ships enabled). Drafting never sends. |
 | **Backlink Monitoring** | Register acquired links; checks verify the link is live on the source page, classify `rel` (dofollow / nofollow / sponsored / ugc), capture anchor text, and detect loss or change between append-only checks. |
 | **Jobs** | Separate worker process, atomic claims, leases and renewal, attempt fencing, retry with jitter, dead-letter, tenant-scoped transactions, heartbeat/readiness and graceful shutdown. Article monthly refresh is intentionally disabled; source revalidation stays scheduled. |
@@ -28,8 +28,8 @@ dependency on BRIGHT AI internal paths or code: integration with BRIGHT AI
 - Node.js ≥ 22. Runtime dependency: `pg` only (no ORM).
 - PostgreSQL when `AUTOPILOT_DATABASE_URL` is set (application role: non-owner,
   `NOBYPASSRLS`). Without it, the in-memory test adapter is used (not durable).
-  Migrations live in `migrations/0001`–`0005`; role setup is
-  `scripts/db/roles.sql`. P06 schema migrations are `0006`–`0008`.
+- Migrations live in `migrations/0001`–`0009`; role setup is
+  `scripts/db/roles.sql`. P06 schema migrations are `0006`–`0008`; P07 scoring history is `0009`.
 
 ## Run locally
 
@@ -73,9 +73,13 @@ POST /api/research/topics | registry | sources | ingest | verify | approve | rej
 POST /api/research/generate-article | publish-article   (publish-article accepts push_to_bright_ai)
 GET  /api/research/statistics
 POST /api/evidence | GET /api/evidence | GET /api/evidence?related_type=…&related_id=…
-POST /api/opportunities                        create (scored; policy violations auto-rejected)
+POST /api/opportunities                        create (starts INSUFFICIENT_DATA until evidence is scored)
 GET  /api/opportunities?status=approved
 POST /api/opportunities/:id/transition         { "to": "qualified" | "approved" | ... }
+POST /api/opportunities/:id/score              score or re-score using explicit factor evidence
+GET  /api/opportunities/:id/scores              paged scoring history
+GET  /api/opportunities/:id/scores/latest       explain factors, coverage, missing data and vetoes
+POST /api/candidates/:id/promote                explicit promotion after candidate review/evidence
 POST /api/outreach/campaigns | templates | messages
 GET  /api/outreach/messages
 POST /api/outreach/messages/:id/submit|approve|reject|send|replied

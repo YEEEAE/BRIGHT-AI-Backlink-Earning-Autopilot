@@ -85,7 +85,10 @@ const PROVIDER_SCHEMAS = Object.freeze({
   },
 });
 
-export function previewAnalyticsCsv({ provider, property_id, date_from, date_to, csv, header_mapping = {} }) {
+export function previewAnalyticsCsv({ provider, property_id, date_from, date_to, csv, header_mapping = {} }, { maxBytes = 2 * 1024 * 1024 } = {}) {
+  if (typeof csv !== 'string') throw err.validation('CSV content must be a string');
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw err.validation('CSV maximum size must be a positive integer');
+  if (Buffer.byteLength(csv, 'utf8') > maxBytes) throw err.payloadTooLarge(`CSV exceeds the ${maxBytes}-byte import limit`);
   if (!PROVIDER_SCHEMAS[provider]) throw err.validation('provider must be gsc, ga4, or bing');
   const schema = PROVIDER_SCHEMAS[provider];
   const property = cleanText(property_id, 'property_id', 300);
@@ -140,7 +143,7 @@ export const DEFAULT_DISCOVERY_PROVIDERS = Object.freeze([
   { provider_id: 'mock', provider_name: 'Synthetic Contract Provider', capabilities: ['brand_mentions','resource_pages','research_references'], authentication_mode: 'none', rate_limit: { per_minute: 0 }, timeout_ms: 1000, status: 'disabled', discovery_methods: ['manual'] },
 ]);
 
-export function createPhase06Services({ store, repos, audit, fetcher, providerAdapters = {}, now = () => new Date() }) {
+export function createPhase06Services({ store, repos, audit, fetcher, providerAdapters = {}, maxCsvBytes = 2 * 1024 * 1024, now = () => new Date() }) {
   const log = (type, id, action, actor, result, details = {}) => audit(type, id, action, actor, result, details);
 
   const sources = {
@@ -187,9 +190,9 @@ export function createPhase06Services({ store, repos, audit, fetcher, providerAd
   };
 
   const analytics = {
-    preview: previewAnalyticsCsv,
+    preview: (input) => previewAnalyticsCsv(input, { maxBytes: maxCsvBytes }),
     async stageImport(input, actor) {
-      const preview = previewAnalyticsCsv(input);
+      const preview = previewAnalyticsCsv(input, { maxBytes: maxCsvBytes });
       if (preview.rejected_rows && input.accept_valid_rows !== true) throw err.validation('CSV contains invalid rows; review the preview and set accept_valid_rows=true to import valid rows only');
       return store.insert('analytics_import_batches', {
         provider: preview.provider, property_id: preview.property_id, date_from: preview.date_from,
@@ -297,6 +300,12 @@ export function createPhase06Services({ store, repos, audit, fetcher, providerAd
 
   const candidates = {
     async create(input, actor, evidence = null) {
+      if (!store.inTransaction) return store.transaction((tx) => {
+        const txAudit = (entityType, entityId, action, auditActor, result, details = {}) => tx.insert('audit_logs', {
+          entity_type: entityType, entity_id: String(entityId), action, actor: auditActor, result, details,
+        });
+        return createPhase06Services({ store: tx, repos, audit: txAudit, fetcher, providerAdapters, maxCsvBytes, now }).candidates.create(input, actor, evidence);
+      });
       if (!CANDIDATE_TYPES.has(input.candidate_type)) throw err.validation('unsupported candidate_type');
       const sourceUrl = canonicalUrl(input.source_url, 'source_url');
       const targetUrl = input.target_url ? canonicalUrl(input.target_url, 'target_url') : null;
@@ -333,17 +342,58 @@ export function createPhase06Services({ store, repos, audit, fetcher, providerAd
     async review(id, status, actor, reason = null) {
       if (!['qualified','review','approved','rejected','disqualified'].includes(status)) throw err.validation('invalid candidate review status');
       const row = await store.get('discovery_candidates', id); if (!row) throw err.notFound('discovery candidate');
-      if (['approved','rejected','disqualified'].includes(status) && row.status === 'approved') throw err.conflict('approved candidate is terminal');
+      const allowed = {
+        discovered: ['qualified','review','approved','rejected','disqualified'],
+        enriched: ['qualified','review','approved','rejected','disqualified'],
+        qualified: ['review','approved','rejected','disqualified'],
+        review: ['qualified','approved','rejected','disqualified'],
+        approved: ['qualified','review'], rejected: [], disqualified: [], duplicate: [],
+      };
+      if (row.promoted_opportunity_id) throw err.conflict('promoted candidates cannot be reopened or reclassified');
+      if (!(allowed[row.status] || []).includes(status)) throw err.conflict(`illegal candidate transition ${row.status} -> ${status}`);
+      if (row.status === 'approved' && (typeof reason !== 'string' || reason.trim().length < 8)) throw err.validation('reopening an approved candidate requires an explicit reason of at least 8 characters');
       if (['rejected','disqualified'].includes(status) && !String(reason || '').trim()) throw err.validation('reason is required');
       if (status === 'approved') {
         const evidence = await store.select('phase06_evidence', { where: [['related_type','eq','discovery_candidate'],['related_id','eq',id]], limit: 1 });
         if (!evidence.length) throw err.validation('candidate requires attached evidence before approval');
       }
       const updated = await store.update('discovery_candidates', id, { status, reviewer: actor, reviewed_at: now().toISOString(), rejection_reason: reason || null });
-      await log('discovery_candidate', id, 'review', actor, status, { reason: reason || null }); return updated;
+      await log('discovery_candidate', id, row.status === 'approved' ? 'reopen' : 'review', actor, status, { reason: reason || null, from: row.status }); return updated;
+    },
+    async promote(id, actor) {
+      if (!store.inTransaction) return store.transaction((tx) => {
+        const txAudit = (entityType, entityId, action, auditActor, result, details = {}) => tx.insert('audit_logs', {
+          entity_type: entityType, entity_id: String(entityId), action, actor: auditActor, result, details,
+        });
+        return createPhase06Services({ store: tx, repos, audit: txAudit, fetcher, providerAdapters, maxCsvBytes, now }).candidates.promote(id, actor);
+      });
+      const candidate = await store.get('discovery_candidates', id);
+      if (!candidate) throw err.notFound('discovery candidate');
+      if (candidate.promoted_opportunity_id) return { promoted: true, deduplicated: true, opportunity: await store.get('opportunities', candidate.promoted_opportunity_id) };
+      if (candidate.status !== 'approved') return { promoted: false, reason: 'candidate_requires_reviewer_approval' };
+      if (!candidate.publisher || !candidate.target_url) return { promoted: false, reason: 'publisher_and_valid_target_url_required' };
+      const evidence = await store.select('phase06_evidence', { where: [['related_type','eq','discovery_candidate'],['related_id','eq',id]], limit: 1 });
+      if (!evidence.length) return { promoted: false, reason: 'candidate_evidence_required' };
+      const typeMap = { brand_mention:'unlinked_mention', unlinked_mention:'unlinked_mention', broken_link:'broken_link', resource_page:'resource_page', editorial_publication:'guest_article', research_reference:'digital_pr' };
+      const type = typeMap[candidate.candidate_type];
+      const promoted = await store.insertIfAbsent('opportunities', {
+        type, domain: new URL(candidate.source_url).hostname, target_page_url: candidate.source_url,
+        title: candidate.title || candidate.publisher, contact_name: null, contact_email: null, contact_form_url: null,
+        relevance: null, authority_estimate: null, editorial_fit: null, research_article_id: null,
+        suggested_anchor: null, suggested_target_url: candidate.target_url, notes: `Promoted from discovery candidate ${id}; no backlink status implied.`,
+        score: 0, grade: 'INSUFFICIENT_DATA', score_factors: [], score_model_version: 'opportunity-score/2.0.0', score_state: 'INSUFFICIENT_DATA',
+        status: 'discovered', rejection_reason: null, approved_by: null, approved_at: null,
+      }, ['type','target_page_url']);
+      const opportunity = promoted.row;
+      if (!promoted.inserted) return { promoted:false, reason:'matching_opportunity_already_exists', opportunity };
+      await store.update('discovery_candidates', id, { promoted_opportunity_id: opportunity.id, promoted_by: actor, promoted_at: now().toISOString() });
+      await log('discovery_candidate', id, 'promote', actor, 'promoted', { opportunity_id: opportunity.id, mapping: typeMap[candidate.candidate_type] });
+      await log('opportunity', opportunity.id, 'candidate_promotion', actor, 'discovered', { candidate_id: id, evidence_reference: evidence[0].evidence_id });
+      return { promoted: true, deduplicated: false, opportunity: await store.get('opportunities', opportunity.id), candidate_id: id, evidence_reference: evidence[0].evidence_id };
     },
     async normalize(id, actor) {
       const row = await store.get('discovery_candidates', id); if (!row) throw err.notFound('discovery candidate');
+      if (row.status === 'approved' || row.promoted_opportunity_id) throw err.conflict('approved or promoted candidates cannot be normalized into another lifecycle state');
       const source = canonicalUrl(row.source_url,'source_url');
       const target = row.target_url ? canonicalUrl(row.target_url,'target_url') : null;
       const key = HASH(JSON.stringify([new URL(source).hostname,row.candidate_type,target,row.raw_observation_hash]));

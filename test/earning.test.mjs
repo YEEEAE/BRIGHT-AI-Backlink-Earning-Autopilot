@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { testEngine, fakeFetch } from './helpers.mjs';
-import { scoreOpportunity, policyViolation } from '../src/modules/opportunities.mjs';
+import { policyViolation } from '../src/modules/opportunities.mjs';
 import { renderTemplate } from '../src/modules/outreach.mjs';
 import { parseAnchors, classifyRel } from '../src/modules/monitoring.mjs';
 import { createRouter } from '../src/api/routes.mjs';
@@ -14,15 +14,20 @@ const oppInput = {
   suggested_anchor: 'إحصائيات حوكمة الذكاء الاصطناعي',
   suggested_target_url: 'https://example.com/research/shadow-ai-statistics/',
 };
+const reviewScore = (value = 80) => ({ factors: Object.fromEntries([
+  'topical_relevance','publisher_trustworthiness','real_audience','editorial_quality','placement_context','target_page_relevance',
+].map((key) => [key, { evidence_class:'OPERATOR_ESTIMATE', raw_value:value, normalized_value:value,
+  captured_at:new Date().toISOString(), explanation:`synthetic review estimate ${value}` }])), vetoes:[] });
+async function makeReviewEligible(ctx, opportunityId) {
+  return ctx.opportunities.scoring.score(opportunityId, reviewScore(), { actor:'operator-1' });
+}
 
-test('opportunity scoring is explainable and uses only supplied signals', () => {
-  const { score, grade, factors } = scoreOpportunity(oppInput);
-  assert.equal(grade, 'A');
-  assert.ok(score >= 70);
-  assert.equal(factors.length, 5);
-  const bare = scoreOpportunity({ type: 'directory', target_page_url: 'https://example.org' });
-  assert.equal(bare.score, 0);
-  assert.match(bare.factors[1].note, /not supplied/);
+test('new opportunities start as insufficient data, never with a legacy grade', async () => {
+  const ctx = await testEngine();
+  const row = await ctx.opportunities.create({ type:'directory', target_page_url:'https://example.org/resources' }, { actor:'operator-1' });
+  assert.equal(row.score_state, 'INSUFFICIENT_DATA');
+  assert.equal(row.grade, 'INSUFFICIENT_DATA');
+  assert.equal((await ctx.opportunities.scoring.latest(row.id)).coverage, 0);
 });
 
 test('policy: paid links, exchanges and PBNs are rejected, never scored up', async () => {
@@ -35,6 +40,7 @@ test('policy: paid links, exchanges and PBNs are rejected, never scored up', asy
     const row = await ctx.opportunities.create(bad, { actor: 'op' });
     assert.equal(row.status, 'rejected');
     assert.match(row.rejection_reason, /refused by policy/);
+    assert.equal((await ctx.opportunities.scoring.latest(row.id)).scoring_state, 'VETOED');
   }
   assert.equal(policyViolation(oppInput), null);
 });
@@ -42,6 +48,7 @@ test('policy: paid links, exchanges and PBNs are rejected, never scored up', asy
 test('opportunity lifecycle requires human approval before outreach state', async () => {
   const ctx = await testEngine();
   const opp = await ctx.opportunities.create(oppInput, { actor: 'op' });
+  await makeReviewEligible(ctx, opp.id);
   await assert.rejects(() => ctx.opportunities.transition(opp.id, 'in_outreach', { actor: 'op' }),
     /illegal opportunity transition/);
   await ctx.opportunities.transition(opp.id, 'qualified', { actor: 'op' });
@@ -53,6 +60,7 @@ test('opportunity lifecycle requires human approval before outreach state', asyn
 test('outreach: drafting never sends; approval + adapter + flag all required', async () => {
   const ctx = await testEngine(); // no sender, sending disabled
   const opp = await ctx.opportunities.create(oppInput, { actor: 'op' });
+  await makeReviewEligible(ctx, opp.id);
   await ctx.opportunities.transition(opp.id, 'qualified', { actor: 'op' });
   await ctx.opportunities.transition(opp.id, 'approved', { actor: 'human-1' });
   const campaign = await ctx.outreach.createCampaign({ name: 'Test campaign' }, { actor: 'op' });
@@ -80,6 +88,7 @@ test('outreach: with fake sender + flag, approved message sends once', async () 
     sender: { send: async (m) => { sent.push(m); return { ref: 'test-ref-1' }; } },
   });
   const opp = await ctx.opportunities.create(oppInput, { actor: 'op' });
+  await makeReviewEligible(ctx, opp.id);
   await ctx.opportunities.transition(opp.id, 'qualified', { actor: 'op' });
   await ctx.opportunities.transition(opp.id, 'approved', { actor: 'human-1' });
   const campaign = await ctx.outreach.createCampaign({ name: 'Test 2' }, { actor: 'op' });
@@ -186,6 +195,7 @@ test('API: actor auth, tenant header, opportunity + outreach flow', async () => 
     method: 'POST', path: '/api/opportunities', headers: ctx.auth.operator, body: oppInput,
   });
   assert.equal(created.status, 201);
+  await router.handle({ method:'POST', path:`/api/opportunities/${created.json.id}/score`, headers:ctx.auth.operator, body:reviewScore() });
   const list = await router.handle({
     method: 'GET', path: '/api/opportunities', headers: ctx.auth.operator,
   });

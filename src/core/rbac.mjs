@@ -11,7 +11,7 @@ const OPERATOR = [
   'research:read', 'research:write', 'research:ingest', 'research:verify',
   'research:generate_article',
   'evidence:read', 'evidence:create',
-  'opportunity:read', 'opportunity:create', 'opportunity:update',
+  'opportunity:read', 'opportunity:create', 'opportunity:update', 'opportunity:score', 'opportunity:scores:read',
   'outreach:read', 'outreach:write', 'outreach:draft', 'outreach:submit',
   'outreach:send', 'outreach:update',
   'backlink:read', 'backlink:register', 'backlink:check',
@@ -29,7 +29,7 @@ const REVIEWER = [
   'evidence:read', 'evidence:review',
   'sources:read', 'sources:review', 'providers:read', 'analytics:read',
   'discovery:read', 'discovery:review', 'aeo:read',
-  'opportunity:read', 'opportunity:approve', 'opportunity:reject',
+  'opportunity:read', 'opportunity:approve', 'opportunity:reject', 'opportunity:scores:read',
   'outreach:read', 'outreach:approve', 'outreach:reject',
   'backlink:read', 'jobs:read', 'outbox:read',
 ];

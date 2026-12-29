@@ -32,14 +32,19 @@ data, if ever needed, must arrive through the BRIGHT AI API like everything
 else.
 
 Earning/outreach/monitoring (`src/modules/`) share the same store and audit
-log. Policy (no paid/PBN/exchange links) is enforced in
-`opportunities.policyViolation`, approval gates in service transitions, and
-sending in `outreach.sendMessage` (approved opportunity + approved message +
-config flag + injected sender adapter).
+log. Opportunity Scoring V2 is in `opportunity-scoring-v2.mjs` and its
+transactional persistence service. It stores nine weighted factor records per
+idempotent scoring run, with explicit evidence class, provenance, freshness,
+missing reason and calculated contribution. A veto makes the run ineligible
+regardless of its displayed numeric score. Approval requires a latest
+veto-free run at 60% coverage. Re-scoring after approval clears approval and
+records the previous decision in the append-only audit log. Outreach sending
+still requires an approved opportunity, approved message, config flag and an
+injected sender adapter.
 
 ## Schema, migrations, RBAC, outbox, evidence
 
-- Migrations (`migrations/0001`–`0008`) are immutable once applied. The engine
+- Migrations (`migrations/0001`–`0009`) are immutable once applied. The engine
   (`src/core/db/migration-engine.mjs`) tracks `version`, `name`, `checksum`,
   `applied_at`, `applied_by` in `schema_migrations`, refuses a changed
   checksum, refuses missing registry files, refuses ordering gaps, applies
@@ -117,6 +122,23 @@ Timeout and result-shape checks exist, but provider-specific quota enforcement
 and health checks are still open. P06 remains partial because the P04/P05 CI
 gate has not passed and final P06 CI evidence is absent; see
 `PHASE-06-ARCHITECTURE.md` and `PHASE-06-CLOSURE.md`.
+
+## Opportunity scoring (PHASE 07, implementation pending acceptance)
+
+`migrations/0009_opportunity_scoring_v2.sql` adds tenant-owned append-only
+scoring runs, factor details and veto records, plus latest-run and promotion
+references. The factor weights are 20/15/10/10/10/10/5/10/10 (total 100).
+Score is the weighted mean of fresh admissible factors; coverage is the sum of
+their weights divided by 100. Missing data remains null and does not contribute.
+Grades A/B/C require coverage of 0.80/0.70/0.60 and scores of 75/60/45;
+adequately covered lower scores receive D. Below 0.60 the result is
+`INSUFFICIENT_DATA`. Thresholds are provisional pending a reviewed calibration
+dataset. Operator estimates are provisional and require reviewer action;
+model inference is excluded from score and coverage. Candidate promotion
+requires an approved candidate, attached evidence, publisher and target URL.
+P07 status remains `IMPLEMENTED — CI BLOCKED` only if the full local unit and
+PostgreSQL gates pass; without those gates the implementation status is
+`PARTIAL — PostgreSQL and official CI evidence unavailable`.
 
 Rate-limit buckets are shared through the storage adapter and keyed by a
 hash. `X-Forwarded-For` is ignored unless the direct socket peer is in

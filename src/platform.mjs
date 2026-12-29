@@ -96,7 +96,7 @@ export function createPlatform({
     const opportunities = createOpportunityService({ store: scoped, audit });
     const outreach = createOutreachService({ store: scoped, config, audit, sender, opportunities });
     const monitoring = createMonitoringService({ store: scoped, fetcher, audit });
-    const phase06 = createPhase06Services({ store: scoped, repos, audit, fetcher, providerAdapters: discoveryProviders, now });
+    const phase06 = createPhase06Services({ store: scoped, repos, audit, fetcher, providerAdapters: discoveryProviders, maxCsvBytes: config.analyticsCsvMaxBytes, now });
 
     const jobHandlers = createJobHandlers({
       discovery, extraction, verification, articles, refresh, monitoring, repos,

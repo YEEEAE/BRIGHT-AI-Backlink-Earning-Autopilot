@@ -15,4 +15,5 @@ export const err = {
   forbidden: (m) => new ResearchError('FORBIDDEN', m, 403),
   disabled: (m) => new ResearchError('FEATURE_DISABLED', m, 503),
   rateLimited: () => new ResearchError('RATE_LIMITED', 'rate limit exceeded', 429),
+  payloadTooLarge: (m) => new ResearchError('PAYLOAD_TOO_LARGE', m, 413),
 };

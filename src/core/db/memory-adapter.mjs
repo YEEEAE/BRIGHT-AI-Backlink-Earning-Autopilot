@@ -3,7 +3,7 @@
 // declarative select/count/countGroups/deleteWhere, tenant transactions and
 // API-key authentication. It never pretends to be durable; it exists so the
 // repository and service layers can be exercised without PostgreSQL.
-import { Store, TABLES } from '../store.mjs';
+import { Store, TABLES, isAppendOnly } from '../store.mjs';
 import { err } from '../errors.mjs';
 
 function isPlainObject(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
@@ -99,8 +99,7 @@ export function createMemoryAdapter({ now = () => new Date(), store = new Store(
     },
     async update(table, id, patch) { return store.update(table, id, patch); },
     async updateWhere(table, where = [], patch = {}) {
-      if (['research_verification_logs', 'audit_logs', 'backlink_checks',
-        'evidence_records', 'outbox_event_history'].includes(table)) {
+      if (isAppendOnly(table)) {
         throw err.forbidden(`${table} is append-only`);
       }
       const rows = store.all(table).filter((row) => matchesWhere(row, where));
@@ -111,8 +110,7 @@ export function createMemoryAdapter({ now = () => new Date(), store = new Store(
       return updated;
     },
     async claimOne(table, { where = [], orderBy = [], set = {}, increment = {} } = {}) {
-      if (['research_verification_logs', 'audit_logs', 'backlink_checks',
-        'evidence_records', 'outbox_event_history'].includes(table)) {
+      if (isAppendOnly(table)) {
         throw err.forbidden(`${table} is append-only`);
       }
       const matches = sortRows(store.all(table).filter((row) => matchesWhere(row, where)), orderBy);
@@ -175,8 +173,7 @@ export function createMemoryAdapter({ now = () => new Date(), store = new Store(
       return [...groups.values()];
     },
     async deleteWhere(table, where = []) {
-      if (['research_verification_logs', 'audit_logs', 'backlink_checks',
-        'evidence_records', 'outbox_event_history'].includes(table)) {
+      if (isAppendOnly(table)) {
         throw err.forbidden(`${table} is append-only`);
       }
       let removed = 0;

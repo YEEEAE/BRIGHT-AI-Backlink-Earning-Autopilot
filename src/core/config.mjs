@@ -40,6 +40,7 @@ export function loadConfig(env = process.env) {
     dbIdleTimeoutMs: Number(env.AUTOPILOT_DB_IDLE_TIMEOUT_MS || 30000),
     dbConnectionTimeoutMs: Number(env.AUTOPILOT_DB_CONNECTION_TIMEOUT_MS || 5000),
     dbStatementTimeoutMs: Number(env.AUTOPILOT_DB_STATEMENT_TIMEOUT_MS || 15000),
+    analyticsCsvMaxBytes: Number(env.AUTOPILOT_ANALYTICS_CSV_MAX_BYTES || 2 * 1024 * 1024),
     fetchTimeoutMs: Number(env.AUTOPILOT_FETCH_TIMEOUT_MS || 10000),
     fetchMaxBytes: Number(env.AUTOPILOT_FETCH_MAX_BYTES || 2 * 1024 * 1024),
     fetchMaxRedirects: 5,

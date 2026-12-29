@@ -1,10 +1,8 @@
-// Backlink Earning: natural-link opportunity discovery records, scoring and
-// classification. Policy is hard-coded: paid links, PBN/link-farm networks,
-// spam/comment links and link exchanges are rejected, never scored up.
-// Scores use only operator-supplied signals — nothing is invented; missing
-// signals score 0 and are named in the explanation.
+// Opportunity lifecycle, hard policy classification and Scoring V2 wiring.
 import { err } from '../core/errors.mjs';
 import { httpsUrl } from '../core/schema.mjs';
+import { createOpportunityScoringService } from './opportunity-scoring-service.mjs';
+import { VETO_CODES } from './opportunity-scoring-v2.mjs';
 
 export const OPPORTUNITY_TYPES = [
   'directory', 'resource_page', 'guest_article', 'digital_pr',
@@ -15,42 +13,12 @@ export const OPPORTUNITY_STATUSES = [
 ];
 const TRANSITIONS = {
   discovered: ['qualified', 'rejected'],
-  qualified: ['approved', 'rejected', 'discovered'],
+  qualified: ['approved', 'rejected'],
   approved: ['in_outreach', 'rejected'],
   in_outreach: ['won', 'lost', 'approved'],
   won: [], lost: ['discovered'], rejected: [],
 };
 const BANNED_NETWORKS = new Set(['pbn', 'link_farm', 'paid_network', 'spam']);
-
-function boundedSignal(value, field) {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 100) {
-    throw err.validation(`${field} must be a number 0-100 (operator-supplied signal)`);
-  }
-  return value;
-}
-
-// Explainable scoring: weighted factors, each named with its contribution.
-export function scoreOpportunity(input) {
-  const factors = [];
-  const add = (name, points, max, note) => factors.push({ name, points, max, note });
-  const relevance = boundedSignal(input.relevance, 'relevance');
-  const authority = boundedSignal(input.authority_estimate, 'authority_estimate');
-  const editorial = boundedSignal(input.editorial_fit, 'editorial_fit');
-  add('relevance', relevance === null ? 0 : Math.round(relevance * 0.35), 35,
-    relevance === null ? 'not supplied' : `operator relevance ${relevance}/100`);
-  add('authority', authority === null ? 0 : Math.round(authority * 0.30), 30,
-    authority === null ? 'not supplied (no third-party metric configured)' : `operator authority estimate ${authority}/100`);
-  add('editorial_fit', editorial === null ? 0 : Math.round(editorial * 0.20), 20,
-    editorial === null ? 'not supplied' : `editorial fit ${editorial}/100`);
-  add('contactability', input.contact_email || input.contact_form_url ? 10 : 0, 10,
-    input.contact_email ? 'named contact email' : input.contact_form_url ? 'contact form' : 'no contact route recorded');
-  add('asset_ready', input.research_article_id ? 5 : 0, 5,
-    input.research_article_id ? 'linked citable research asset' : 'no linked research asset yet');
-  const score = factors.reduce((sum, f) => sum + f.points, 0);
-  const grade = score >= 70 ? 'A' : score >= 50 ? 'B' : score >= 30 ? 'C' : 'D';
-  return { score, grade, factors };
-}
 
 export function policyViolation(input) {
   if (input.paid_link_offered) return 'paid link offered: refused by policy';
@@ -62,13 +30,23 @@ export function policyViolation(input) {
 }
 
 export function createOpportunityService({ store, audit }) {
+  const scoring = createOpportunityScoringService({ store, audit });
   async function create(input, { actor }) {
+    if (!store.inTransaction) return store.transaction((tx) => {
+      const txAudit = (entityType, entityId, action, auditActor, result, details = {}) => tx.insert('audit_logs', {
+        entity_type: entityType, entity_id: String(entityId), action, actor: auditActor, result, details,
+      });
+      return createOpportunityService({ store: tx, audit: txAudit }).create(input, { actor });
+    });
     if (!OPPORTUNITY_TYPES.includes(input?.type)) {
       throw err.validation(`type must be one of ${OPPORTUNITY_TYPES.join(', ')}`);
     }
     const target = httpsUrl(String(input.target_page_url || ''), 'target_page_url');
     const violation = policyViolation(input);
-    const { score, grade, factors } = scoreOpportunity(input);
+    const vetoCode = !violation ? null
+      : input.paid_link_offered ? VETO_CODES[0]
+        : input.link_exchange_required ? VETO_CODES[1]
+          : ['pbn','link_farm','paid_network'].includes(String(input.network_type || '').toLowerCase()) ? VETO_CODES[2] : VETO_CODES[3];
     const row = await store.insert('opportunities', {
       type: input.type,
       domain: target.hostname.toLowerCase(),
@@ -85,34 +63,49 @@ export function createOpportunityService({ store, audit }) {
       suggested_target_url: input.suggested_target_url
         ? httpsUrl(input.suggested_target_url, 'suggested_target_url').href : null,
       notes: input.notes || null,
-      score, grade, score_factors: factors,
+      score: 0, grade: 'INSUFFICIENT_DATA', score_factors: [],
+      score_model_version: 'opportunity-score/2.0.0', score_state: 'INSUFFICIENT_DATA',
       status: violation ? 'rejected' : 'discovered',
       rejection_reason: violation,
       approved_by: null, approved_at: null,
     });
     await audit('opportunity', row.id, violation ? 'policy_reject' : 'create', actor,
-      violation ? 'rejected' : 'ok', { score, grade, violation });
-    return row;
+      violation ? 'rejected' : 'ok', { score: row.score, grade: row.grade, violation });
+    await scoring.score(row.id, { vetoes: vetoCode ? [{
+      code: vetoCode, explanation: violation, operator_decision: true,
+    }] : [] }, { actor });
+    return (await store.get('opportunities', row.id));
   }
 
-  async function transition(id, to, { actor }) {
+  async function transition(id, to, { actor, reason = null }) {
     const row = await store.get('opportunities', id);
     if (!row) throw err.notFound('opportunity');
     if (!(TRANSITIONS[row.status] || []).includes(to)) {
       throw err.conflict(`illegal opportunity transition ${row.status} -> ${to}`);
     }
+    if ((row.status === 'lost' && to === 'discovered') || (row.status === 'in_outreach' && to === 'approved')) {
+      if (typeof reason !== 'string' || reason.trim().length < 8) throw err.validation('reopening requires an explicit reason of at least 8 characters');
+    }
+    if (to === 'approved') {
+      const latest = await scoring.latest(id);
+      if (!latest || !latest.review_eligible) throw err.conflict('opportunity requires a scorable, veto-free v2 result with at least 60% evidence coverage');
+    }
     const patch = { status: to };
     if (to === 'approved') { // human approval gate before any outreach
       patch.approved_by = actor; patch.approved_at = new Date().toISOString();
     }
+    if (row.status === 'in_outreach' && to === 'approved') {
+      patch.approval_invalidated_at = new Date().toISOString();
+      patch.approval_invalidation_reason = reason.trim();
+    }
     if (to === 'rejected') patch.rejection_reason = row.rejection_reason || 'rejected by operator';
     const updated = await store.update('opportunities', id, patch);
-    await audit('opportunity', id, `transition_${to}`, actor, 'ok', { from: row.status });
+    await audit('opportunity', id, `transition_${to}`, actor, 'ok', { from: row.status, reason });
     return updated;
   }
 
   return {
-    create, transition,
+    create, transition, scoring,
     byId: (id) => store.get('opportunities', id),
     list: ({ status = null, type = null, minScore = null } = {}) => {
       const where = [];

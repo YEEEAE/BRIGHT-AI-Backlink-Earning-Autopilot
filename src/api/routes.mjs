@@ -163,12 +163,13 @@ export function createRouter(platform) {
       }
       if (method === 'POST' && id === 'import') {
         requirePermission(identity, 'analytics:import');
-        const batch = await ctx.analytics.stageImport(body, actor);
-        const queued = await ctx.jobs.enqueue('analytics_import', { schema_version: 1, actor, batch_id: batch.id }, {
-          idempotencyKey: `analytics-import:${batch.id}`,
-          actor,
+        return ctx.transaction(async (tx) => {
+          const batch = await tx.analytics.stageImport(body, actor);
+          const queued = await tx.jobs.enqueue('analytics_import', { schema_version: 1, actor, batch_id: batch.id }, {
+            idempotencyKey: `analytics-import:${batch.id}`, actor,
+          });
+          return { status: 202, json: { batch, job: queued.job, deduplicated: queued.deduplicated } };
         });
-        return { status: 202, json: { batch, job: queued.job, deduplicated: queued.deduplicated } };
       }
       if (method === 'GET' && id === 'batches') {
         requirePermission(identity, 'analytics:read');
@@ -211,12 +212,14 @@ export function createRouter(platform) {
     if (resource === 'candidates') {
       if (method === 'POST' && !id) {
         requirePermission(identity, 'discovery:create');
-        const result = await ctx.candidates.create(body, actor, body.evidence || null);
-        if (result.deduplicated) return { status: 200, json: result };
-        const job = await ctx.jobs.enqueue('candidate_normalize', { schema_version: 1, candidate_id: result.candidate.id, actor }, {
-          idempotencyKey: `candidate-normalize:${result.candidate.id}`, actor,
+        return ctx.transaction(async (tx) => {
+          const result = await tx.candidates.create(body, actor, body.evidence || null);
+          if (result.deduplicated) return { status: 200, json: result };
+          const job = await tx.jobs.enqueue('candidate_normalize', { schema_version: 1, candidate_id: result.candidate.id, actor }, {
+            idempotencyKey: `candidate-normalize:${result.candidate.id}`, actor,
+          });
+          return { status: 202, json: { ...result, job: job.job } };
         });
-        return { status: 202, json: { ...result, job: job.job } };
       }
       if (method === 'GET' && !id) {
         requirePermission(identity, 'discovery:read');
@@ -225,6 +228,17 @@ export function createRouter(platform) {
       if (method === 'POST' && id && action === 'review') {
         requirePermission(identity, 'discovery:review');
         return { status: 200, json: await ctx.candidates.review(id, body.status, actor, body.reason) };
+      }
+      if (method === 'POST' && id && action === 'promote') {
+        requirePermission(identity, 'opportunity:create');
+        return ctx.transaction(async (tx) => {
+          const result = await tx.candidates.promote(id, actor);
+          if (result.promoted && !result.deduplicated) {
+            result.scoring = await tx.opportunities.scoring.score(result.opportunity.id, {}, { actor });
+            result.opportunity = await tx.opportunities.byId(result.opportunity.id);
+          }
+          return { status: 200, json: result };
+        });
       }
       throw err.notFound('route');
     }
@@ -353,7 +367,23 @@ export function createRouter(platform) {
     if (resource === 'opportunities') {
       if (method === 'POST' && !id) {
         requirePermission(identity, 'opportunity:create');
-        return { status: 201, json: await ctx.opportunities.create(body, { actor }) };
+        return ctx.transaction(async (tx) => {
+          const opportunity = await tx.opportunities.create(body, { actor });
+          const scoring = await tx.opportunities.scoring.latest(opportunity.id);
+          return { status: 201, json: { ...(await tx.opportunities.byId(opportunity.id)), scoring } };
+        });
+      }
+      if (method === 'POST' && id && action === 'score') {
+        requirePermission(identity, 'opportunity:score');
+        return { status: 200, json: await ctx.opportunities.scoring.score(id, body, { actor }) };
+      }
+      if (method === 'GET' && id && action === 'scores' && !seg[4]) {
+        requirePermission(identity, 'opportunity:scores:read');
+        return { status: 200, json: await ctx.opportunities.scoring.history(id, query) };
+      }
+      if (method === 'GET' && id && action === 'scores' && seg[4] === 'latest') {
+        requirePermission(identity, 'opportunity:scores:read');
+        return { status: 200, json: await ctx.opportunities.scoring.latest(id) };
       }
       if (method === 'GET' && !id) {
         requirePermission(identity, 'opportunity:read');
@@ -371,7 +401,7 @@ export function createRouter(platform) {
           : to === 'rejected' ? 'opportunity:reject'
             : 'opportunity:update';
         requirePermission(identity, permission);
-        return { status: 200, json: await ctx.opportunities.transition(id, to, { actor }) };
+        return { status: 200, json: await ctx.opportunities.transition(id, to, { actor, reason: body.reason || null }) };
       }
       throw err.notFound('route');
     }

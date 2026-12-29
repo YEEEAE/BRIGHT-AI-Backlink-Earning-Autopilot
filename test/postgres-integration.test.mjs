@@ -744,3 +744,52 @@ test('PG-24 P06 source starts pending and cannot register research source before
     source_url: `https://${source.domain}/report`,
   }, 'operator-1'), /not approved and enabled/);
 });
+
+test('PG-25 P07 scoring is tenant-isolated, concurrent-idempotent, append-only and rollback-safe', { skip }, async (t) => {
+  const ctx = await pgEngine(t);
+  const opp = await ctx.opportunities.create({ type:'resource_page', target_page_url:`https://example.org/p07-${tag()}` }, { actor:'operator-1' });
+  const factors = Object.fromEntries(['topical_relevance','publisher_trustworthiness','real_audience','editorial_quality','placement_context','target_page_relevance'].map((key) => [key, {
+    evidence_class:'OPERATOR_ESTIMATE', raw_value:80, normalized_value:80,
+    captured_at:new Date().toISOString(), explanation:'synthetic PG integration estimate',
+  }]));
+  const [a,b] = await Promise.all([
+    ctx.opportunities.scoring.score(opp.id, { factors }, { actor:'operator-1' }),
+    ctx.opportunities.scoring.score(opp.id, { factors }, { actor:'operator-1' }),
+  ]);
+  assert.equal(a.id, b.id);
+  assert.equal((await ctx.store.count('opportunity_score_runs', { where:[['opportunity_id','eq',opp.id]] })), 2); // initial missing run + one idempotent V2 run
+  assert.equal((await ctx.store.count('opportunity_score_factors', { where:[['score_run_id','eq',a.id]] })), 9);
+  await assert.rejects(() => ctx.store.update('opportunity_score_runs', a.id, { score:0 }), /append-only/);
+  const factorRow = (await ctx.store.select('opportunity_score_factors', { where:[['score_run_id','eq',a.id]], limit:1 }))[0];
+  await assert.rejects(() => ctx.store.delete('opportunity_score_factors', factorRow.id), /append-only/);
+
+  const changed = { factors:{ ...factors, topical_relevance:{ ...factors.topical_relevance, normalized_value:79 } } };
+  await assert.rejects(() => ctx.transaction(async (tx) => {
+    const originalInsert = tx.store.insert.bind(tx.store);
+    tx.store.insert = async (table, fields) => {
+      if (table === 'opportunity_score_factors') throw new Error('synthetic scoring rollback');
+      return originalInsert(table, fields);
+    };
+    await tx.opportunities.scoring.score(opp.id, changed, { actor:'operator-1' });
+  }), /synthetic scoring rollback/);
+  assert.equal(await ctx.store.count('opportunity_score_runs', { where:[['opportunity_id','eq',opp.id]] }), 2);
+  assert.notEqual((await ctx.opportunities.byId(opp.id)).latest_score_run_id, null);
+
+  const otherTenant = await ctx.platform.createTenant({ name:'Other P07 tenant', slug:`other-${tag()}` });
+  const other = await ctx.platform.tenant(otherTenant.id);
+  assert.equal(await other.opportunities.scoring.latest(opp.id).catch((e) => e.status), 404);
+});
+
+test('PG-26 concurrent candidate promotion cannot create duplicate opportunities', { skip }, async (t) => {
+  const ctx = await pgEngine(t);
+  const candidate = await ctx.candidates.create({ candidate_type:'resource_page', source_url:`https://example.org/p07-resource-${tag()}`, target_url:'https://example.com/research/ai', publisher:'Synthetic publisher' }, 'operator-1', {
+    source_url:'https://example.org/p07-evidence', exact_excerpt:'Synthetic candidate evidence', evidence_class:'OPERATOR_ESTIMATE', extracted_value:'synthetic fixture',
+  });
+  await ctx.candidates.review(candidate.candidate.id, 'approved', 'reviewer-1');
+  const [first, second] = await Promise.all([
+    ctx.candidates.promote(candidate.candidate.id, 'operator-1'),
+    ctx.candidates.promote(candidate.candidate.id, 'operator-1'),
+  ]);
+  assert.equal([first,second].filter((result) => result.promoted).length, 1);
+  assert.equal(await ctx.store.count('opportunities', { where:[['target_page_url','eq',candidate.candidate.source_url]] }), 1);
+});

@@ -19,6 +19,7 @@ export const TENANT_TABLES = [
   // P06 discovery, imports, AEO/GEO and provenance.
   'analytics_import_batches', 'analytics_metrics', 'discovery_providers',
   'discovery_candidates', 'aeo_observations', 'phase06_evidence',
+  'opportunity_score_runs', 'opportunity_score_factors', 'opportunity_score_vetoes',
 ];
 // P05 platform-level tables (not tenant-owned): worker heartbeats and hashed
 // rate-limit buckets. They carry no tenant data or personal identifiers.
@@ -49,6 +50,7 @@ const UNIQUE = {
   discovery_providers: [['tenant_id', 'provider_id']],
   discovery_candidates: [['tenant_id', 'dedupe_key']],
   phase06_evidence: [['tenant_id', 'evidence_id']],
+  opportunity_score_runs: [['tenant_id', 'opportunity_id', 'model_version', 'input_fingerprint']],
 };
 
 const FK = {
@@ -68,7 +70,7 @@ const FK = {
     ['statistic_id', 'research_statistics', false],
   ],
   research_article_revisions: [['article_id', 'research_articles', false]],
-  opportunities: [['research_article_id', 'research_articles', true]],
+  opportunities: [['research_article_id', 'research_articles', true], ['latest_score_run_id', 'opportunity_score_runs', true]],
   outreach_messages: [
     ['campaign_id', 'outreach_campaigns', false],
     ['opportunity_id', 'opportunities', true],
@@ -79,12 +81,16 @@ const FK = {
   actor_api_keys: [['actor_id', 'tenant_actors', false]],
   outbox_event_history: [['outbox_id', 'outbox_events', false]],
   analytics_metrics: [['import_batch_id', 'analytics_import_batches', false]],
+  opportunity_score_factors: [['score_run_id', 'opportunity_score_runs', false]],
+  opportunity_score_vetoes: [['score_run_id', 'opportunity_score_runs', false]],
+  opportunity_score_runs: [['opportunity_id', 'opportunities', false]],
+  discovery_candidates: [['promoted_opportunity_id', 'opportunities', true]],
 };
 
 const APPEND_ONLY = new Set([
   'research_verification_logs', 'audit_logs', 'backlink_checks',
   'evidence_records', 'outbox_event_history',
-  'phase06_evidence',
+  'phase06_evidence', 'opportunity_score_runs', 'opportunity_score_factors', 'opportunity_score_vetoes',
 ]);
 
 export function isAppendOnly(table) { return APPEND_ONLY.has(table); }
