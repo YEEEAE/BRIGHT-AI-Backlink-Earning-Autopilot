@@ -106,3 +106,4 @@ docs/            architecture + integration notes
 - No admin frontend, billing, or end-user auth (operator token only).
 - AI extraction and the BRIGHT AI integration are unconfigured by design.
 # BACKLINK-EARNING-AUTOPILOT
+# BACKLINK-EARNING-AUTOPILOT
