@@ -1,4 +1,4 @@
-# BRIGHT-AI-Backlink-Earning-Autopilot
+# BRIGHT-AI-Backlink-Earning-Autopilot 
 
 Independent AI-powered **Backlink Earning, Digital PR, Research Discovery,
 Outreach Management, and Backlink Monitoring Platform**.
@@ -105,3 +105,4 @@ docs/            architecture + integration notes
 - No cron/scheduler process; jobs drain on demand or via your scheduler.
 - No admin frontend, billing, or end-user auth (operator token only).
 - AI extraction and the BRIGHT AI integration are unconfigured by design.
+# BACKLINK-EARNING-AUTOPILOT
