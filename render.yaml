@@ -1,0 +1,140 @@
+# BrightAI Render Blueprint — independent production Node SSR origin.
+# npm start applies redirects.json before static files via scripts/server.mjs;
+# src/middleware.ts also resolves aliases that reach Astro.
+
+services:
+  - type: web
+    runtime: node
+    # Separate from the audit and staging services.
+    name: brightai-production
+    plan: free
+    region: ohio
+    branch: main
+    autoDeployTrigger: commit
+    # The committed lockfile is package-lock.json; no pnpm lockfile is present.
+    buildCommand: npm ci && npm run build
+    # Validate on the isolated service URL first. Production routing requires
+    # T27 and owner approval. The existing static service is a separate origin.
+    startCommand: npm start
+    # Fail closed: the platform probe is readiness, so traffic is not routed
+    # until dependencies are ready. /healthz/ stays the separate liveness probe
+    # for a dead process; both spellings are answered without a redirect.
+    healthCheckPath: /readyz/
+    envVars:
+      - key: AIGAS_REQUIRE_PINNED_RELEASE
+        value: "true"
+      # One Node origin. The service named above is the only Node origin allowed
+      # to serve this domain; a process whose RENDER_SERVICE_NAME differs exits
+      # with ORIGIN_SERVICE_MISMATCH at startup. DNS must be pointed here and
+      # nowhere else — see docs/ORIGIN-CONTRACT.md and the pre-DNS preflight
+      # (`npm run verify:origin`). The static-site origin is a separate host and
+      # answers 404 for /healthz, /readyz and /app/.
+      - key: AIGAS_REQUIRE_CANONICAL_ORIGIN
+        value: "true"
+      # Optional operator claim. RENDER_GIT_COMMIT is the platform claim, so a
+      # missing value does not block the build. When set it must equal the
+      # deployed commit; a mismatch fails the build and /readyz/ reports it.
+      - key: AIGAS_RELEASE_SHA
+        sync: false
+      - key: NODE_VERSION
+        value: 22.23.5
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: 10000
+      # Owner-authorized 2026-12-02: expose the portal on this Node service so
+      # /app/trial/ and /auth/sign-up/ answer their own contracts instead of the
+      # static origin's 404. Rollback: set this back to "false" and redeploy;
+      # /app/* returns the closed-gate 503 and /auth/* the unavailable state.
+      - key: AIGAS_APP_ENABLED
+        value: "true"
+      # Readiness probes the auth JWKS host (2s timeout, 15s cache). It is the
+      # production service requires this check to verify Auth connectivity.
+      - key: AIGAS_HEALTH_AUTH_PROBE
+        value: "true"
+      # Runtime secret names required for a working service. Values are set in
+      # the Render dashboard only, never in this file:
+      #   DATABASE_URL, NEON_AUTH_BASE_URL, NEON_AUTH_JWKS_URL.
+      # Production must use the dedicated production Neon branch (young-frog)
+      # after schema parity + least-privilege runtime login are provisioned;
+      # never point production at the audit or staging branch.
+      # Keep AIGAS_RELEASE_SHA equal to the 40-character deployed commit.
+      - key: AIGAS_REQUIRE_RLS
+        value: "true"
+      - key: AIGAS_DB_RUNTIME_ROLE
+        value: aigas_runtime
+      # Google is the only credential entry point after R12.2. Enable only on an
+      # environment whose Neon Auth Google provider and Trusted Origins are
+      # verified (production: https://brightai.live); never on a staging branch.
+      - key: AIGAS_GOOGLE_OAUTH_ENABLED
+        sync: false
+      # Extra trusted origins for isolated verification hosts. Canonical
+      # https://brightai.live and https://www.brightai.live are always accepted
+      # by src/server/api/origin.mjs; this value is only for onrender.com probes.
+      - key: AIGAS_API_ORIGINS
+        sync: false
+      # Trial onboarding secrets (signed challenge + IP hash). Values live in the
+      # Render dashboard only and are required when NODE_ENV=production.
+      - key: AIGAS_TRIAL_AUTH_SECRET
+        sync: false
+      - key: AIGAS_TRIAL_IP_HASH_SECRET
+        sync: false
+      # HMAC key (>=32 bytes) for signed multi-turn Secure Chat context.
+      - key: AIGAS_SC_CONTEXT_KEY
+        sync: false
+      # Operator switch for extended trial operations. Default (unset) stays
+      # browse-only; "extended" uses the granted 100-unit quota.
+      - key: AIGAS_TRIAL_OPERATIONS
+        sync: false
+      # Server-only Groq. Use the single credential name GROQ_API_KEY; never add
+      # AIGAS_SC_GROQ_API_KEY here. No model/provider entry is enrolled in source
+      # yet, so live AI stays blocked until an owner approval record is added and
+      # the model is verified against this account. Budget values are operator
+      # inputs; do not invent them. AIGAS_GROQ_BUDGET_FILE must point at an
+      # existing durable shared ledger (never auto-created).
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        sync: false
+      - key: AIGAS_GROQ_DAILY_BUDGET_USD
+        sync: false
+      - key: AIGAS_GROQ_MONTHLY_BUDGET_USD
+        sync: false
+      - key: AIGAS_GROQ_BUDGET_FILE
+        sync: false
+      # Optional Ollama. Render loopback is the container itself and cannot reach
+      # the operator's Mac; a live route requires an approved private gateway
+      # (or co-location) and must never expose port 11434 publicly. OLLAMA_API_KEY
+      # is not authentication and is rejected. Leave AIGAS_SC_PROVIDER unset to
+      # keep the provider closed; a production enable needs both approval flags.
+      - key: AIGAS_SC_PROVIDER
+        sync: false
+      - key: OLLAMA_BASE_URL
+        sync: false
+      - key: OLLAMA_MODEL
+        sync: false
+      - key: AIGAS_SC_OLLAMA_ENROLLMENT
+        sync: false
+      - key: AIGAS_SC_OLLAMA_CONNECTIVITY
+        sync: false
+      # Traceability: RENDER_SERVICE_ID / RENDER_SERVICE_NAME / RENDER_GIT_COMMIT
+      # are injected by Render; AIGAS_DEPLOY_ID and AIGAS_IMAGE_DIGEST are
+      # optional operator/CI values that /readyz/ reports when present.
+      - key: DATABASE_URL
+        sync: false
+      - key: NEON_AUTH_BASE_URL
+        sync: false
+      - key: NEON_AUTH_JWKS_URL
+        sync: false
+      # Preserved for existing dashboard compatibility; the current site has no chat API.
+      - key: REDIS_URL
+        sync: false
+    # Operator runbook: docs/APP-PORTAL-RUNTIME-HANDOFF.md
+    # Data/secret handling and rotation: docs/DATA-PRIVACY-AND-SECURITY.md
+    # Branch protection, backup/restore and rollback: docs/NEON-BRANCH-PROTECTION-RUNBOOK.md
+    # DATABASE_URL must be a least-privilege runtime role before the portal is enabled;
+    # never paste a secret value into this file or any tracked file.
+    # Static-site header rules do not belong to this Node web service.
+    # src/middleware.ts sets baseline headers (framing, referrer, permissions,
+    # HSTS on HTTPS) and private /app/* no-store/noindex headers.
+    # Keep TLS termination at the operator-managed edge; do not downgrade to HTTP.
