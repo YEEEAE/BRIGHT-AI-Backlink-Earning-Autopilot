@@ -1,0 +1,13 @@
+{
+  "name": "bright-ai-backlink-earning-autopilot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Independent AI-powered Backlink Earning, Digital PR, Research Discovery, Outreach Management, and Backlink Monitoring Platform.",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node src/api/server.mjs",
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check src/platform.mjs && node --check src/api/server.mjs && node --test test/*.test.mjs"
+  }
+}
