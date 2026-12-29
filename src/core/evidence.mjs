@@ -32,7 +32,7 @@ export const EVIDENCE_TYPES = [
 ];
 
 export const VERIFICATION_RESULTS = ['pass', 'partial', 'fail', 'not_verified'];
-export const RELATED_TYPES = ['statistic', 'opportunity', 'backlink', 'backlink_check'];
+export const RELATED_TYPES = ['statistic', 'opportunity', 'backlink', 'backlink_check', 'discovery_candidate', 'aeo_observation'];
 
 const INTEGRITY_FIELDS = [
   'evidence_id', 'tenant_id', 'source_url', 'canonical_url', 'captured_at',

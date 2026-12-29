@@ -59,9 +59,9 @@ export function createDiscoveryService({ repos, fetcher }) {
     const existing = await repos.sources.byCanonicalUrl(fields.canonical_url);
     if (existing) return { source: existing, deduplicated: true };
     const registryEntry = await repos.registry.byDomain(fields.domain);
-    if (!registryEntry) {
+    if (!registryEntry || registryEntry.approval_status !== 'approved' || registryEntry.enabled !== true) {
       throw err.forbidden(
-        `domain ${fields.domain} is not in the source registry; register it first (allowlist)`);
+        `domain ${fields.domain} is not approved and enabled for discovery`);
     }
     const source = await repos.sources.create({ ...fields, registry_id: registryEntry.id });
     await repos.log('source', source.id, 'discover', actor, 'ok', { domain: fields.domain });

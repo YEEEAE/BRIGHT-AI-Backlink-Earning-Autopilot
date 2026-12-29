@@ -21,6 +21,7 @@ dependency on BRIGHT AI internal paths or code: integration with BRIGHT AI
 | **RBAC** | Tenant-bound actors (`operator`, `reviewer`) with separated permission sets; API keys stored as SHA-256 hashes only, returned once, never logged. Platform-admin token only guards provisioning. |
 | **Transactional outbox** | Idempotent events enqueued in the same transaction as the originating write, lease claiming/renewal, exponential backoff retry, dead-letter, append-only history. External providers remain disabled in PHASE 05 even if credentials or a flag are present. |
 | **Evidence contract** | `evidence_records` persists `evidence/1.0.0` fields with integrity digest re-verified on read; `MISSING` is explicit and never becomes zero. |
+| **Discovery & data intelligence (P06)** | Trusted sources start pending/disabled; provider-separated GSC/GA4/Bing CSV imports retain preview/errors/provenance; discovery providers default disabled; candidates require evidence and human review; AEO observations distinguish mentions, citations and unavailable results. No external APIs are connected. |
 
 ## Requirements
 
@@ -28,7 +29,7 @@ dependency on BRIGHT AI internal paths or code: integration with BRIGHT AI
 - PostgreSQL when `AUTOPILOT_DATABASE_URL` is set (application role: non-owner,
   `NOBYPASSRLS`). Without it, the in-memory test adapter is used (not durable).
   Migrations live in `migrations/0001`–`0005`; role setup is
-  `scripts/db/roles.sql`.
+  `scripts/db/roles.sql`. P06 schema migrations are `0006`–`0008`.
 
 ## Run locally
 
@@ -123,9 +124,10 @@ src/core/db/     postgres-adapter, memory-adapter, migration-engine, migrate-cli
 src/research/    discovery, fetcher, extraction, verification, reliability,
                  articles, seo, refresh, jobs, repositories
 src/modules/     opportunities, outreach, monitoring, brightai-client
+src/discovery/   P06 trusted sources, imports, providers, candidates, AEO
 src/api/         routes + zero-dependency HTTP server
 src/platform.mjs composition root (multi-tenant, async storage)
-migrations/      PostgreSQL schema + RLS + evidence/RBAC/outbox (0001–0004)
+migrations/      PostgreSQL schema + RLS + evidence/RBAC/outbox/P06 (0001–0008)
 scripts/db/      roles.sql (migrator / app / test role separation)
 test/            node --test suites (synthetic fixtures; PG integration when
                  AUTOPILOT_TEST_DATABASE_URL is set)
@@ -143,8 +145,9 @@ docs/            architecture + integration notes
 - PHASE 04/05 closure is conditional on the updated GitHub Actions workflow
   completing successfully on the authorized repository revision. See
   `docs/PHASE-04-CLOSURE.md` and `docs/PHASE-05-CLOSURE.md` for current evidence.
-- PHASE 06 has not started because its required stabilization gate has not
-  been proven by GitHub Actions.
+- PHASE 06 local implementation is **PARTIAL**. Its P04/P05 stabilization
+  gate remains failed/unexplained in GitHub Actions, and no final P06 CI run
+  exists. See `docs/PHASE-06-CLOSURE.md` and `docs/PHASE-06-TEST-RESULTS.md`.
 - No sender adapter (email provider) wired; outreach cannot send until one is
   implemented and enabled.
 - No admin frontend, billing, or end-user auth UI (platform-admin provisioning

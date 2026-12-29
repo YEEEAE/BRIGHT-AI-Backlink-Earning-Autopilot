@@ -17,6 +17,9 @@ const OPERATOR = [
   'backlink:read', 'backlink:register', 'backlink:check',
   'jobs:read', 'jobs:manage',
   'outbox:read', 'outbox:enqueue',
+  'sources:read', 'sources:register', 'providers:read', 'providers:manage',
+  'analytics:read', 'analytics:import', 'discovery:read', 'discovery:create',
+  'aeo:read', 'aeo:create',
 ];
 
 const REVIEWER = [
@@ -24,6 +27,8 @@ const REVIEWER = [
   'research:read', 'research:approve_statistic', 'research:reject_statistic',
   'article:approve_publication',
   'evidence:read', 'evidence:review',
+  'sources:read', 'sources:review', 'providers:read', 'analytics:read',
+  'discovery:read', 'discovery:review', 'aeo:read',
   'opportunity:read', 'opportunity:approve', 'opportunity:reject',
   'outreach:read', 'outreach:approve', 'outreach:reject',
   'backlink:read', 'jobs:read', 'outbox:read',

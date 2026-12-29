@@ -29,6 +29,7 @@ import { createMonitoringService } from './modules/monitoring.mjs';
 import { createBrightAiClient } from './modules/brightai-client.mjs';
 import { createJobHandlers } from './worker/handlers.mjs';
 import { createReadiness } from './worker/readiness.mjs';
+import { createPhase06Services } from './discovery/phase06.mjs';
 
 function defaultAdapter(config, now) {
   if (config.databaseUrl) {
@@ -48,6 +49,7 @@ function defaultAdapter(config, now) {
 
 export function createPlatform({
   config = loadConfig(), fetchImpl, requestImpl, resolveHost, provider, sender,
+  discoveryProviders = {},
   allowTestFetchAdapter = false,
   adapter = null, now = () => new Date(),
 } = {}) {
@@ -94,9 +96,11 @@ export function createPlatform({
     const opportunities = createOpportunityService({ store: scoped, audit });
     const outreach = createOutreachService({ store: scoped, config, audit, sender, opportunities });
     const monitoring = createMonitoringService({ store: scoped, fetcher, audit });
+    const phase06 = createPhase06Services({ store: scoped, repos, audit, fetcher, providerAdapters: discoveryProviders, now });
 
     const jobHandlers = createJobHandlers({
       discovery, extraction, verification, articles, refresh, monitoring, repos,
+      ...phase06,
     });
 
     async function health() {
@@ -134,6 +138,7 @@ export function createPlatform({
     const ctx = {
       tenant: tenantRow, store: scoped, repos, discovery, extraction, verification,
       articles, jobs, refresh, opportunities, outreach, monitoring, outbox,
+      ...phase06,
       jobHandlers, health, audit, fetcher, brightAi, platform,
       async transaction(fn) {
         return scoped.transaction(async (txScoped) => {

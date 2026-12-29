@@ -1,38 +1,28 @@
-# BRIGHT AI Backlink Earning Autopilot — Phase 05.1 Report
+# BRIGHT AI Backlink Earning Autopilot — Phase 06 Report
 
-## Executive decision
+## Executive result
 
-**CONDITIONAL / BLOCKED AT GATE A.** Local P04/P05 implementation and database-backed tests pass. The required GitHub Actions verification has not passed for the updated workflow, so PHASE 06 did not start.
+**CONDITIONAL / PARTIAL.** P06 local implementation has been added, but the required P04/P05 GitHub Actions gate was failed on the observed baseline, with no job steps or retrievable logs. That root cause remains unknown. P04/P05 and P06 are not closed; no release claim is made.
 
-## Baseline
+## Baseline and scope
 
-- Branch: `main`
-- Local and latest observed remote commit: `85000d96466ce901e34eccf85e299bb8b0624839`
-- Working tree was clean before this task.
-- CI run 13 for that commit reported `failure`; the available connector returned no step details and the log endpoint returned 404. Failure cause is unknown.
-- Local tests used Node 24.20.0. CI is configured for Node 22.
+- Branch: `main`; baseline commit: `3c371bc33f3abff007cf82d5e07b6846cfdb4aff`.
+- GitHub run 14 for that commit reported failure. No execution steps were present and log retrieval returned 404.
+- P06 changes are local and uncommitted. No commit, push, deploy, external write, paid API, production database, real outreach or publication occurred.
+- Project version: `0.1.0`; Node contract: `>=22`; runtime PostgreSQL driver: `pg`.
 
-## Changes
+## Local implementation
 
-- Added independent worker, scheduler, outbox-dispatcher and rate-limit test files.
-- Added PostgreSQL concurrency coverage for workers, leases/fencing/rollback, outbox enqueue/claim, rate limits and independent schedulers.
-- Disabled article monthly-refresh scheduling until an article-specific refresh operation is implemented. Source revalidation remains active.
-- Hard-disabled built-in external integrations during PHASE 05, regardless of credentials or the existing flag.
-- Expanded GitHub Actions with an isolated PostgreSQL service/database, separate migrator/app roles, unit and integration test steps, secret scan and test-result artifacts.
-- Updated README, architecture, environment example and P04/P05 closure/test-result documents.
+- Source Registry: pending/disabled by default, separate approval/reliability/reachability, audit, reviewer decisions and queued revalidation.
+- Analytics: provider-separated GSC/GA4/Bing CSV preview and validation, explicit partial-import acceptance, durable rejected-row report, provenance and idempotent worker processing.
+- Discovery: disabled-by-default provider registry and adapter boundary; candidate types for mentions, broken links, resource pages, editorial publications and research references; evidence and reviewer gate; no automatic outreach.
+- AEO/GEO: timestamped manual observations distinguish mention, citation, not-present and unavailable.
+- PostgreSQL: migrations `0006`–`0008`; tenant isolation and append-only evidence constraints.
 
-## Verification
+## Evidence and remaining work
 
-- Unit/contract/security/component tests: **94 PASS / 0 FAIL / 0 SKIP**.
-- PostgreSQL integration tests on isolated `autopilot_p05_test`, migrations applied with `autopilot_migrator`, tests run as non-owner `autopilot_app`: **20 PASS / 0 FAIL / 0 SKIP**.
-- Combined local result: **114 PASS / 0 FAIL / 0 SKIP**.
-- No production database or external provider was used.
+Final local results: **105 unit tests and 24 PostgreSQL integration tests passed (129 total)**. External provider APIs are not connected. Provider-specific health checks and quota enforcement remain unimplemented. No real source approvals, first-party analytics data, Saudi coverage benchmark or live AEO measurements exist. Provider evaluation is a sourced technical shortlist, not a measured accuracy or purchasing decision. Details are in `docs/PHASE-06-TEST-RESULTS.md`.
 
-## Phase status
+Required next acceptance steps: establish a successful P04/P05 GitHub Actions run; run the final P06 unit and isolated PostgreSQL suites; address provider health/quota controls before enabling adapters; then obtain authorized source and data reviews. Until these gates pass, status remains **PARTIAL / CONDITIONAL**.
 
-- P04: **PARTIAL** — local PostgreSQL acceptance passes; GitHub Actions gate is unverified.
-- P05: **PARTIAL** — local worker/scheduler/outbox/rate-limit acceptance passes; GitHub Actions gate is unverified.
-- P06: **NOT STARTED / BLOCKED** — Gate A requires successful GitHub Actions execution on the updated workflow.
-- Completion estimate: **not estimated**; P06 is unimplemented and the acceptance gate remains open.
-
-No commit, push, deployment, provider activation, email, publication, or paid action was performed.
+Detailed documents: `docs/PHASE-06-ARCHITECTURE.md`, `docs/PHASE-06-SOURCE-REGISTRY.md`, `docs/PHASE-06-DATA-IMPORTS.md`, `docs/PHASE-06-DISCOVERY-PROVIDERS.md`, `docs/PHASE-06-AEO-GEO-PROTOCOL.md`, `docs/PHASE-06-PROVIDER-EVALUATION.md`, `docs/PHASE-06-TEST-RESULTS.md`, and `docs/PHASE-06-CLOSURE.md`.

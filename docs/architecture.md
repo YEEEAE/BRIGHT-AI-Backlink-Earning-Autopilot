@@ -39,7 +39,7 @@ config flag + injected sender adapter).
 
 ## Schema, migrations, RBAC, outbox, evidence
 
-- Migrations (`migrations/0001`–`0005`) are immutable once applied. The engine
+- Migrations (`migrations/0001`–`0008`) are immutable once applied. The engine
   (`src/core/db/migration-engine.mjs`) tracks `version`, `name`, `checksum`,
   `applied_at`, `applied_by` in `schema_migrations`, refuses a changed
   checksum, refuses missing registry files, refuses ordering gaps, applies
@@ -99,6 +99,24 @@ The outbox dispatcher claims only event types whose integration is enabled.
 All built-in external integration types are hard-disabled in this phase, so
 credentials and a feature flag cannot cause a network side effect. Events stay
 pending until a separately accepted integration phase.
+
+## Discovery and analytics (PHASE 06, partial)
+
+`src/discovery/phase06.mjs` composes trusted-source review, CSV analytics
+imports, provider registry, discovery candidates and AEO observations. New
+tenant-owned tables use RLS and FORCE RLS. Source approval is distinct from
+reliability and reachability. Import preview is side-effect free; partial
+imports require explicit `accept_valid_rows: true`, persist row-numbered error
+reports and store only valid metrics. GSC, GA4 and Bing remain separate
+providers and units. Discovery candidates do not create outreach; approval
+requires evidence and an authenticated reviewer. AEO captures are manual and
+separate mentions from citations and unavailable observations.
+
+No real providers are connected. External discovery providers default off.
+Timeout and result-shape checks exist, but provider-specific quota enforcement
+and health checks are still open. P06 remains partial because the P04/P05 CI
+gate has not passed and final P06 CI evidence is absent; see
+`PHASE-06-ARCHITECTURE.md` and `PHASE-06-CLOSURE.md`.
 
 Rate-limit buckets are shared through the storage adapter and keyed by a
 hash. `X-Forwarded-For` is ignored unless the direct socket peer is in

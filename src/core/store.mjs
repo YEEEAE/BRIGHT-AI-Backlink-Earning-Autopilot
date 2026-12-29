@@ -16,6 +16,9 @@ export const TENANT_TABLES = [
   // P04: evidence contract, RBAC identities, transactional outbox
   'evidence_records', 'tenant_actors', 'actor_api_keys',
   'outbox_events', 'outbox_event_history',
+  // P06 discovery, imports, AEO/GEO and provenance.
+  'analytics_import_batches', 'analytics_metrics', 'discovery_providers',
+  'discovery_candidates', 'aeo_observations', 'phase06_evidence',
 ];
 // P05 platform-level tables (not tenant-owned): worker heartbeats and hashed
 // rate-limit buckets. They carry no tenant data or personal identifiers.
@@ -42,6 +45,10 @@ const UNIQUE = {
   tenant_actors: [['tenant_id', 'name']],
   actor_api_keys: [['key_hash']],
   outbox_events: [['tenant_id', 'idempotency_key']],
+  analytics_metrics: [['tenant_id', 'import_batch_id', 'metric_name', 'reporting_date', 'dimensions']],
+  discovery_providers: [['tenant_id', 'provider_id']],
+  discovery_candidates: [['tenant_id', 'dedupe_key']],
+  phase06_evidence: [['tenant_id', 'evidence_id']],
 };
 
 const FK = {
@@ -71,11 +78,13 @@ const FK = {
   backlink_checks: [['backlink_id', 'backlinks', false]],
   actor_api_keys: [['actor_id', 'tenant_actors', false]],
   outbox_event_history: [['outbox_id', 'outbox_events', false]],
+  analytics_metrics: [['import_batch_id', 'analytics_import_batches', false]],
 };
 
 const APPEND_ONLY = new Set([
   'research_verification_logs', 'audit_logs', 'backlink_checks',
   'evidence_records', 'outbox_event_history',
+  'phase06_evidence',
 ]);
 
 export function isAppendOnly(table) { return APPEND_ONLY.has(table); }
@@ -101,7 +110,11 @@ export class Store {
       if (cols.some((c) => row[c] === null || row[c] === undefined)) continue;
       for (const other of this.tables[table].values()) {
         if (other.id === ignoreId) continue;
-        if (cols.every((c) => other[c] === row[c])) {
+        if (cols.every((c) => {
+          const left = other[c]; const right = row[c];
+          if (left && right && typeof left === 'object' && typeof right === 'object') return JSON.stringify(left) === JSON.stringify(right);
+          return left === right;
+        })) {
           throw err.conflict(`unique violation on ${table}(${cols.join(',')})`);
         }
       }

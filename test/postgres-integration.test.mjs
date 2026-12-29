@@ -666,3 +666,81 @@ test('PG-20 independent schedulers deduplicate source jobs and ignore inactive t
   assert.equal(jobs[0].payload.source_id, source.id);
   assert.ok(!jobs.some((row) => row.tenant_id === inactive.id));
 });
+
+test('PG-21 P06 tables have FORCE RLS and app-role grants preserve evidence immutability', { skip }, async (t) => {
+  const ctx = await pgEngine(t);
+  const { rows } = await ctx.platform.adapter.pool.query(`
+    SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+    WHERE n.nspname='public' AND c.relname = ANY($1::text[])
+    ORDER BY c.relname`, [[
+    'analytics_import_batches','analytics_metrics','discovery_providers',
+    'discovery_candidates','aeo_observations','phase06_evidence',
+  ]]);
+  assert.equal(rows.length, 6);
+  for (const row of rows) { assert.equal(row.relrowsecurity, true); assert.equal(row.relforcerowsecurity, true); }
+  const grants = await ctx.platform.adapter.pool.query(`
+    SELECT has_table_privilege(current_user,'phase06_evidence','UPDATE') AS can_update,
+           has_table_privilege(current_user,'phase06_evidence','DELETE') AS can_delete`);
+  assert.equal(grants.rows[0].can_update, false);
+  assert.equal(grants.rows[0].can_delete, false);
+});
+
+test('PG-22 P06 analytics import is tenant-bound, worker-processed and idempotent', { skip }, async (t) => {
+  const a = await pgEngine(t, { name: 'P06 Analytics A' });
+  const b = await pgEngine(t, { name: 'P06 Analytics B' });
+  const batch = await a.analytics.stageImport({
+    provider: 'gsc', property_id: 'sc-domain:example.com', date_from: '2026-12-01', date_to: '2026-12-31',
+    csv: 'date,clicks,impressions,query\n2026-12-01,4,40,"حوكمة الذكاء الاصطناعي"',
+  }, 'operator-1');
+  await a.jobs.enqueue('analytics_import', { schema_version: 1, batch_id: batch.id, actor: 'operator-1' }, {
+    idempotencyKey: `pg-p06-import-${tag()}`,
+  });
+  const scopedPlatform = {
+    adapter: a.platform.adapter,
+    listTenants: async () => [a.tenant],
+    tenant: a.platform.tenant.bind(a.platform),
+  };
+  const worker = createWorker({ platform: scopedPlatform, workerId: 'pg-p06-worker', pollMs: 10 });
+  const claimed = await worker.claimNext();
+  assert.ok(claimed);
+  const result = await worker.processJob(claimed.tenantCtx, claimed.job);
+  assert.equal(result.status, 'done', (await a.repos.jobs.byId(claimed.job.id)).last_error);
+  assert.equal((await a.store.select('analytics_metrics')).length, 2);
+  assert.equal((await b.store.get('analytics_import_batches', batch.id)), null);
+  await a.analytics.processImport(batch.id, 'operator-1');
+  assert.equal((await a.store.select('analytics_metrics')).length, 2);
+});
+
+test('PG-23 P06 candidate approval requires immutable evidence and remains tenant-isolated', { skip }, async (t) => {
+  const a = await pgEngine(t, { name: 'P06 Candidate A' });
+  const b = await pgEngine(t, { name: 'P06 Candidate B' });
+  const result = await a.candidates.create({
+    candidate_type: 'resource_page', source_url: 'https://publisher.example/resources',
+    target_url: 'https://brightai.live/products/risk-engine/',
+  }, 'operator-1', {
+    source_url: 'https://publisher.example/resources',
+    exact_excerpt: 'Synthetic evidence fixture: the page lists AI governance resources.',
+    evidence_class: 'OPERATOR_ESTIMATE', extracted_value: 'synthetic observation', verification_result: 'partial',
+  });
+  const approved = await a.candidates.review(result.candidate.id, 'approved', 'reviewer-1');
+  assert.equal(approved.status, 'approved');
+  assert.equal(await b.store.get('discovery_candidates', result.candidate.id), null);
+  const evidence = await a.store.select('phase06_evidence', { where: [['related_id','eq',result.candidate.id]] });
+  assert.equal(evidence.length, 1);
+  await assert.rejects(() => a.platform.adapter.runTenantOperation(a.tenant.id, (tx) =>
+    tx.update('phase06_evidence', evidence[0].id, { exact_excerpt: 'tampered' })), /append-only/);
+});
+
+test('PG-24 P06 source starts pending and cannot register research source before review', { skip }, async (t) => {
+  const ctx = await pgEngine(t);
+  const { source } = await ctx.sources.register({
+    domain: `pending-${tag()}.example`, publisher_name: 'Synthetic pending source', source_type: 'academic',
+  }, 'operator-1');
+  assert.equal(source.approval_status, 'pending_review');
+  assert.equal(source.enabled, false);
+  await assert.rejects(() => ctx.discovery.registerSource({
+    publisher: source.publisher, title: 'Synthetic pending report', source_type: 'academic',
+    source_url: `https://${source.domain}/report`,
+  }, 'operator-1'), /not approved and enabled/);
+});

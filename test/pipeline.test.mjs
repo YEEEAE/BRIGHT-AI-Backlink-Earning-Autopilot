@@ -9,7 +9,7 @@ test('discovery: registry allowlist required, dedup by canonical URL', async () 
   await assert.rejects(engine.discovery.registerSource({
     publisher: 'x', title: 'y', source_type: 'government',
     source_url: 'https://not-registered.example/report',
-  }, 'tester'), /not in the source registry/);
+  }, 'tester'), /not approved and enabled for discovery/);
   const { source } = await seedTopicAndSource(engine);
   const again = await engine.discovery.registerSource({
     publisher: 'جهة اختبار حكومية', title: 'تقرير اختبار', source_type: 'government',

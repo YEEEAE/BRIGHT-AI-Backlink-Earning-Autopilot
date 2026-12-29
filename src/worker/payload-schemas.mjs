@@ -154,6 +154,31 @@ const defs = {
       };
     },
   },
+  trusted_source_revalidate: {
+    version: JOB_SCHEMA_VERSION,
+    fields: ['schema_version', 'actor', 'source_id'],
+    validate(payload) { return { source_id: requireString(payload, 'source_id', { max: 200 }), actor: requireString(payload, 'actor', { required: false, max: 200 }) || undefined }; },
+  },
+  analytics_import: {
+    version: JOB_SCHEMA_VERSION,
+    fields: ['schema_version', 'actor', 'batch_id'],
+    validate(payload) { return { batch_id: requireString(payload, 'batch_id', { max: 200 }), actor: requireString(payload, 'actor', { required: false, max: 200 }) || undefined }; },
+  },
+  candidate_normalize: {
+    version: JOB_SCHEMA_VERSION,
+    fields: ['schema_version', 'actor', 'candidate_id'],
+    validate(payload) { return { candidate_id: requireString(payload, 'candidate_id', { max: 200 }), actor: requireString(payload, 'actor', { required: false, max: 200 }) || undefined }; },
+  },
+  provider_query: {
+    version: JOB_SCHEMA_VERSION,
+    fields: ['schema_version', 'actor', 'provider_id', 'request'],
+    validate(payload) {
+      const provider_id = requireString(payload, 'provider_id', { max: 100 });
+      const request = payload.request === undefined ? {} : payload.request;
+      if (!isPlainObject(request)) throw new PayloadInvalidError('request must be an object');
+      return { provider_id, request, actor: requireString(payload, 'actor', { required: false, max: 200 }) || undefined };
+    },
+  },
 };
 
 export const JOB_PAYLOAD_SCHEMAS = Object.freeze(Object.fromEntries(

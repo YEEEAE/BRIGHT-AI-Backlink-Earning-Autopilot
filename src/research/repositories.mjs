@@ -43,10 +43,18 @@ export function createRepositories(store) {
       list: () => store.select('research_topics', { orderBy: [['created_at', 'asc']] }),
     },
     registry: {
-      create: (f) => store.insert('research_source_registry', { enabled: true, feed_url: null, ...f }),
+      create: (f) => store.insert('research_source_registry', {
+        enabled: false, feed_url: null, approval_status: 'pending_review',
+        allowed_discovery_methods: ['manual'], reliability_status: 'unassessed',
+        publisher_name: f.publisher_name || f.publisher, owner: null, owner_contact: null,
+        country: null, language: 'und', last_verified_at: null, approved_by: null,
+        approved_at: null, disabled_reason: null, source_metadata: {}, ...f,
+      }),
+      byId: (id) => store.get('research_source_registry', id),
+      update: (id, patch) => store.update('research_source_registry', id, patch),
       list: () => store.select('research_source_registry', { orderBy: [['created_at', 'asc']] }),
       enabledDomains: async () => new Set((await store.select('research_source_registry', {
-        where: [['enabled', 'eq', true]],
+        where: [['enabled', 'eq', true], ['approval_status', 'eq', 'approved']],
       })).map((r) => r.domain)),
       byDomain: async (domain) => (await store.select('research_source_registry', {
         where: [['domain', 'domainOrSubdomain', domain]], limit: 1,

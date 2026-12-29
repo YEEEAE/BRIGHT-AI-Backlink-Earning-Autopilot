@@ -42,6 +42,7 @@ export async function testEngine(overrides = {}) {
       'https://example.gov.sa/report': { body: `<html><body><p>${SOURCE_TEXT}</p></body></html>` },
     }),
     requestImpl: overrides.requestImpl,
+    discoveryProviders: overrides.discoveryProviders,
     resolveHost: overrides.resolveHost || (async () => ['93.184.216.34']),
     provider: overrides.provider,
     sender: overrides.sender,
@@ -73,8 +74,12 @@ export async function seedTopicAndSource(engine) {
     title: 'Shadow AI في السعودية (اختبار)', slug: 'shadow-ai',
     description: 'test topic', language: 'ar', geography: 'Saudi Arabia', industry: null,
   });
-  await engine.discovery.registerDomain(
+  const { entry } = await engine.discovery.registerDomain(
     { domain: 'example.gov.sa', publisher: 'جهة اختبار حكومية', source_type: 'government' }, 'tester');
+  await engine.repos.registry.update(entry.id, {
+    enabled: true, approval_status: 'approved', approved_by: 'synthetic-reviewer',
+    approved_at: new Date().toISOString(),
+  });
   const { source } = await engine.discovery.registerSource({
     publisher: 'جهة اختبار حكومية', title: 'تقرير اختبار', source_type: 'government',
     source_url: 'https://example.gov.sa/report', publication_date: '2026-01-15',

@@ -10,6 +10,13 @@ import { createRateLimiter } from '../core/rate-limit.mjs';
 import { pagination, pageResult, validateTopic } from '../core/schema.mjs';
 import { assertCan } from '../core/rbac.mjs';
 
+function cleanApiRequestKey(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9._:-]{8,128}$/.test(value)) {
+    throw err.validation('idempotency_key must be 8-128 safe characters');
+  }
+  return value;
+}
+
 export function createRouter(platform) {
   const { config } = platform;
   const limiter = createRateLimiter({
@@ -121,6 +128,119 @@ export function createRouter(platform) {
     const ctx = await platform.tenant(identity.tenant_id);
     const actor = identity.actor_name;
     const [resource, id, action] = rest;
+
+    // ---- P06 trusted sources ----
+    if (resource === 'trusted-sources') {
+      if (method === 'POST' && !id) {
+        requirePermission(identity, 'sources:register');
+        return { status: 201, json: await ctx.sources.register(body, actor) };
+      }
+      if (method === 'GET' && !id) {
+        requirePermission(identity, 'sources:read');
+        const rows = query.approved === 'true' ? await ctx.sources.approved() : await ctx.sources.list();
+        return { status: 200, json: rows };
+      }
+      if (method === 'POST' && id && action === 'review') {
+        requirePermission(identity, 'sources:review');
+        return { status: 200, json: await ctx.sources.review(id, body.decision, actor, body.reason) };
+      }
+      if (method === 'POST' && id && action === 'revalidate') {
+        requirePermission(identity, 'sources:register');
+        const queued = await ctx.jobs.enqueue('trusted_source_revalidate', { schema_version: 1, source_id: id, actor }, {
+          idempotencyKey: `trusted-source-revalidate:${id}:${new Date().toISOString().slice(0,10)}`,
+          actor,
+        });
+        return { status: 202, json: queued };
+      }
+      throw err.notFound('route');
+    }
+
+    // ---- P06 analytics imports; preview is side-effect free ----
+    if (resource === 'analytics') {
+      if (method === 'POST' && id === 'preview') {
+        requirePermission(identity, 'analytics:import');
+        return { status: 200, json: ctx.analytics.preview(body) };
+      }
+      if (method === 'POST' && id === 'import') {
+        requirePermission(identity, 'analytics:import');
+        const batch = await ctx.analytics.stageImport(body, actor);
+        const queued = await ctx.jobs.enqueue('analytics_import', { schema_version: 1, actor, batch_id: batch.id }, {
+          idempotencyKey: `analytics-import:${batch.id}`,
+          actor,
+        });
+        return { status: 202, json: { batch, job: queued.job, deduplicated: queued.deduplicated } };
+      }
+      if (method === 'GET' && id === 'batches') {
+        requirePermission(identity, 'analytics:read');
+        return { status: 200, json: await ctx.analytics.listBatches() };
+      }
+      if (method === 'GET' && id === 'metrics') {
+        requirePermission(identity, 'analytics:read');
+        return { status: 200, json: await ctx.analytics.listMetrics(query) };
+      }
+      throw err.notFound('route');
+    }
+
+    // ---- P06 provider registry; all non-manual providers default disabled ----
+    if (resource === 'discovery-providers') {
+      if (method === 'GET' && !id) {
+        requirePermission(identity, 'providers:read');
+        return { status: 200, json: await ctx.providers.list() };
+      }
+      if (method === 'POST' && !id) {
+        requirePermission(identity, 'providers:manage');
+        return { status: 201, json: await ctx.providers.register(body, actor) };
+      }
+      if (method === 'POST' && id && action === 'query') {
+        requirePermission(identity, 'discovery:create');
+        const requestId = cleanApiRequestKey(body.idempotency_key);
+        const queued = await ctx.jobs.enqueue('provider_query', { schema_version: 1, provider_id: id, request: body.request || {}, actor }, {
+          idempotencyKey: `provider-query:${id}:${requestId}`,
+          actor,
+        });
+        return { status: 202, json: queued };
+      }
+      if (method === 'POST' && id && ['enable','disable'].includes(action)) {
+        requirePermission(identity, 'providers:manage');
+        return { status: 200, json: await ctx.providers.setStatus(id, action === 'enable' ? 'enabled' : 'disabled', actor) };
+      }
+      throw err.notFound('route');
+    }
+
+    // ---- P06 discovery candidates and human review ----
+    if (resource === 'candidates') {
+      if (method === 'POST' && !id) {
+        requirePermission(identity, 'discovery:create');
+        const result = await ctx.candidates.create(body, actor, body.evidence || null);
+        if (result.deduplicated) return { status: 200, json: result };
+        const job = await ctx.jobs.enqueue('candidate_normalize', { schema_version: 1, candidate_id: result.candidate.id, actor }, {
+          idempotencyKey: `candidate-normalize:${result.candidate.id}`, actor,
+        });
+        return { status: 202, json: { ...result, job: job.job } };
+      }
+      if (method === 'GET' && !id) {
+        requirePermission(identity, 'discovery:read');
+        return { status: 200, json: await ctx.candidates.list(query) };
+      }
+      if (method === 'POST' && id && action === 'review') {
+        requirePermission(identity, 'discovery:review');
+        return { status: 200, json: await ctx.candidates.review(id, body.status, actor, body.reason) };
+      }
+      throw err.notFound('route');
+    }
+
+    // ---- P06 manually captured AEO/GEO observations ----
+    if (resource === 'aeo') {
+      if (method === 'POST' && id === 'observations') {
+        requirePermission(identity, 'aeo:create');
+        return { status: 201, json: await ctx.aeo.create(body, actor) };
+      }
+      if (method === 'GET' && id === 'observations') {
+        requirePermission(identity, 'aeo:read');
+        return { status: 200, json: await ctx.aeo.list(query) };
+      }
+      throw err.notFound('route');
+    }
 
     // ---- Research discovery / verification / articles ----
     if (resource === 'research') {

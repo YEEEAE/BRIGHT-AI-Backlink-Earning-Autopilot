@@ -11,7 +11,8 @@ import { computeBackoffMs } from '../core/retry-policy.mjs';
 import { classifyJobError } from '../core/job-errors.mjs';
 
 export const JOB_TYPES = ['discover', 'ingest', 'extract', 'verify',
-  'generate_article', 'monthly_refresh', 'source_revalidate', 'backlink_check'];
+  'generate_article', 'monthly_refresh', 'source_revalidate', 'backlink_check',
+  'trusted_source_revalidate', 'analytics_import', 'candidate_normalize', 'provider_query'];
 
 export const JOB_STATUSES = ['queued', 'running', 'done', 'dead'];
 

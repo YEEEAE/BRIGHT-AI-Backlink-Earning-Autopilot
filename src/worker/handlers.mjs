@@ -16,6 +16,7 @@ function guarded(jobType, fn) {
 export function createJobHandlers(services) {
   const {
     discovery, extraction, verification, articles, refresh, monitoring, repos,
+    sources, analytics, candidates, providers,
   } = services;
   const actorOf = (payload, fallback = 'job') => payload.actor || fallback;
 
@@ -65,5 +66,16 @@ export function createJobHandlers(services) {
     backlink_check: guarded('backlink_check', async (p) => monitoring.check(p.backlink_id, {
       actor: actorOf(p),
     })),
+
+    trusted_source_revalidate: guarded('trusted_source_revalidate', async (p) => sources.revalidate(p.source_id, actorOf(p, 'source-revalidation'))),
+    analytics_import: guarded('analytics_import', async (p) => analytics.processImport(p.batch_id, actorOf(p, 'analytics-import'))),
+    candidate_normalize: guarded('candidate_normalize', async (p) => candidates.normalize(p.candidate_id, actorOf(p, 'candidate-normalization'))),
+    provider_query: guarded('provider_query', async (p) => {
+      const actor = actorOf(p, 'provider-query');
+      const observations = await providers.query(p.provider_id, p.request, actor);
+      const results = [];
+      for (const observation of observations) results.push(await candidates.create(observation, actor, observation.evidence || null));
+      return { observations: observations.length, candidates: results.length };
+    }),
   };
 }
