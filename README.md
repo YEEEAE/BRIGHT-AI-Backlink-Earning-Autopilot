@@ -107,3 +107,4 @@ docs/            architecture + integration notes
 - AI extraction and the BRIGHT AI integration are unconfigured by design.
 # BACKLINK-EARNING-AUTOPILOT
 # BACKLINK-EARNING-AUTOPILOT
+# BACKLINK-EARNING-AUTOPILOT
