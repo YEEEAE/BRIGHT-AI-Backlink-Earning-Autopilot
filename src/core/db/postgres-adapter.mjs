@@ -129,6 +129,14 @@ export function createPostgresAdapter({
           case 'lte': params.push(value); return `${c} <= $${params.length}`;
           case 'isNull': return `${c} IS NULL`;
           case 'notNull': return `${c} IS NOT NULL`;
+          case 'ltColumn':
+          case 'lteColumn':
+          case 'gtColumn':
+          case 'gteColumn': {
+            assertColumns(cols, table, [value]);
+            const opSql = { ltColumn: '<', lteColumn: '<=', gtColumn: '>', gteColumn: '>=' }[op];
+            return `${c} ${opSql} ${q(value)}`;
+          }
           case 'domainOrSubdomain':
             params.push(value);
             return `($${params.length} = ${c} OR $${params.length} LIKE '%.' || ${c})`;
@@ -188,6 +196,55 @@ export function createPostgresAdapter({
         return res.rows[0];
       },
 
+      // Atomic idempotent insert: INSERT ... ON CONFLICT (cols) DO NOTHING.
+      // ON CONFLICT does not abort the enclosing transaction, so a concurrent
+      // duplicate can be read back safely inside the same transaction.
+      async insertIfAbsent(table, fields, conflictColumns = []) {
+        assertTable(table);
+        if (!Array.isArray(conflictColumns) || conflictColumns.length === 0) {
+          throw err.validation('insertIfAbsent requires conflict columns');
+        }
+        const cols = await getColumns(rawQuery, table);
+        assertColumns(cols, table, conflictColumns);
+        const data = { ...(fields || {}) };
+        if (cols.has('id') && data.id === undefined) data.id = randomUUID();
+        const nowIso = now().toISOString();
+        if (cols.has('created_at') && data.created_at === undefined) data.created_at = nowIso;
+        if (cols.has('updated_at') && data.updated_at === undefined) data.updated_at = nowIso;
+        const entries = Object.entries(data);
+        for (const [key] of entries) {
+          if (!cols.has(key)) throw err.validation(`unknown column ${table}.${key}`);
+        }
+        const names = [];
+        const placeholders = [];
+        const params = [];
+        for (const [key, value] of entries) {
+          const type = cols.get(key);
+          const isJsonb = type === 'jsonb';
+          names.push(q(key));
+          params.push(normalizeValue(value, isJsonb));
+          placeholders.push(isJsonb ? `$${params.length}::jsonb` : `$${params.length}`);
+        }
+        const conflictSql = conflictColumns.map(q).join(', ');
+        const sql = `INSERT INTO ${q(table)} (${names.join(', ')}) VALUES (${placeholders.join(', ')}) `
+          + `ON CONFLICT (${conflictSql}) DO NOTHING RETURNING *`;
+        const res = await run(sql, params, table);
+        if (res.rows.length) return { row: res.rows[0], inserted: true };
+        const lookupParams = [];
+        const lookupSql = conflictColumns.map((col) => {
+          const value = data[col];
+          lookupParams.push(normalizeValue(value, cols.get(col) === 'jsonb'));
+          return `${q(col)} = $${lookupParams.length}`;
+        }).join(' AND ');
+        const existing = await run(
+          `SELECT * FROM ${q(table)} WHERE ${lookupSql} LIMIT 1`, lookupParams, table,
+        );
+        if (!existing.rows.length) {
+          throw err.conflict(`conflict on ${table}(${conflictColumns.join(',')}) could not be resolved`);
+        }
+        return { row: existing.rows[0], inserted: false };
+      },
+
       async update(table, id, patch) {
         assertTable(table);
         if (isAppendOnly(table)) throw err.forbidden(`${table} is append-only`);
@@ -219,6 +276,84 @@ export function createPostgresAdapter({
         const res = await run(sql, params, table);
         if (!res.rows.length) throw err.notFound(`${table} ${id}`);
         return res.rows[0];
+      },
+
+      // Conditional multi-row update. Returns the updated rows (possibly empty)
+      // instead of throwing, so callers can treat zero rows as a lease/state
+      // conflict without aborting the transaction.
+      async updateWhere(table, where = [], patch = {}) {
+        assertTable(table);
+        if (isAppendOnly(table)) throw err.forbidden(`${table} is append-only`);
+        const cols = await getColumns(rawQuery, table);
+        const data = { ...(patch || {}) };
+        delete data.id;
+        delete data.tenant_id;
+        delete data.created_at;
+        delete data.updated_at;
+        const names = Object.keys(data);
+        for (const key of names) {
+          if (!cols.has(key)) throw err.validation(`unknown column ${table}.${key}`);
+        }
+        const sets = [];
+        const params = [];
+        for (const key of names) {
+          const type = cols.get(key);
+          const isJsonb = type === 'jsonb';
+          params.push(normalizeValue(data[key], isJsonb));
+          sets.push(`${q(key)} = ${isJsonb ? `$${params.length}::jsonb` : `$${params.length}`}`);
+        }
+        if (cols.has('updated_at')) {
+          params.push(now().toISOString());
+          sets.push(`${q('updated_at')} = $${params.length}`);
+        }
+        if (!sets.length) sets.push(`${q('id')} = ${q('id')}`);
+        const whereSql = buildWhere(where, params, cols, table);
+        const res = await run(
+          `UPDATE ${q(table)} SET ${sets.join(', ')}${whereSql} RETURNING *`, params, table,
+        );
+        return res.rows;
+      },
+
+      // Atomic claim using SELECT ... FOR UPDATE SKIP LOCKED. The row lock and
+      // the update happen in one statement; two concurrent workers can never
+      // claim the same row. Increment columns are computed in SQL.
+      async claimOne(table, { where = [], orderBy = [], set = {}, increment = {} } = {}) {
+        assertTable(table);
+        if (isAppendOnly(table)) throw err.forbidden(`${table} is append-only`);
+        const cols = await getColumns(rawQuery, table);
+        const sets = [];
+        const params = [];
+        for (const [key, value] of Object.entries(set || {})) {
+          assertColumns(cols, table, [key]);
+          const isJsonb = cols.get(key) === 'jsonb';
+          params.push(normalizeValue(value, isJsonb));
+          sets.push(`${q(key)} = ${isJsonb ? `$${params.length}::jsonb` : `$${params.length}`}`);
+        }
+        for (const [key, amount] of Object.entries(increment || {})) {
+          assertColumns(cols, table, [key]);
+          params.push(amount);
+          sets.push(`${q(key)} = ${q(key)} + $${params.length}`);
+        }
+        if (cols.has('updated_at')) {
+          params.push(now().toISOString());
+          sets.push(`${q('updated_at')} = $${params.length}`);
+        }
+        if (!sets.length) sets.push(`${q('id')} = ${q('id')}`);
+        const whereSql = buildWhere(where, params, cols, table);
+        let orderSql = '';
+        if (orderBy && orderBy.length) {
+          const parts = orderBy.map(([col, dir = 'asc']) => {
+            assertColumns(cols, table, [col]);
+            if (dir !== 'asc' && dir !== 'desc') throw err.validation('invalid sort direction');
+            return `${q(col)} ${dir.toUpperCase()}`;
+          });
+          orderSql = ` ORDER BY ${parts.join(', ')}`;
+        }
+        const sql = `UPDATE ${q(table)} SET ${sets.join(', ')} `
+          + `WHERE ${q('id')} IN (SELECT ${q('id')} FROM ${q(table)}${whereSql}`
+          + `${orderSql} LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`;
+        const res = await run(sql, params, table);
+        return res.rows[0] || null;
       },
 
       async delete(table, id) {
@@ -373,6 +508,27 @@ export function createPostgresAdapter({
       }
     },
 
+    // Atomic fixed-window rate limit counter (platform-level, no tenant RLS
+    // because bucket keys are hashed opaque identifiers with no PII).
+    async incrementRateLimit({ key, scope, windowStart, now: at = now() }) {
+      const res = await pool.query(
+        `INSERT INTO rate_limit_buckets (id, bucket_key, scope, window_start, count, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 1, $5, $5)
+         ON CONFLICT (bucket_key) DO UPDATE
+           SET count = rate_limit_buckets.count + 1, updated_at = EXCLUDED.updated_at
+         RETURNING count, window_start`,
+        [randomUUID(), key, scope, windowStart.toISOString(), at.toISOString()],
+      );
+      return { count: res.rows[0].count, window_start: res.rows[0].window_start };
+    },
+
+    async cleanupRateLimit({ before }) {
+      const res = await pool.query(
+        'DELETE FROM rate_limit_buckets WHERE window_start < $1', [before.toISOString()],
+      );
+      return res.rowCount;
+    },
+
     async authenticateApiKey(keyHash) {
       if (!keyHash) return null;
       const client = await pool.connect();
@@ -399,6 +555,11 @@ export function createPostgresAdapter({
       }
     },
 
+    async ping() {
+      const started = Date.now();
+      await pool.query('SELECT 1');
+      return { ok: true, latency_ms: Date.now() - started };
+    },
     async close() { await pool.end(); },
     pool,
   };

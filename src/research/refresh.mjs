@@ -4,19 +4,25 @@ import { fingerprint } from '../core/store.mjs';
 import { numberAppearsInText } from './extraction.mjs';
 
 export function createRefreshService({ repos, fetcher, jobs, verification }) {
-  async function scheduleMonthlyRefresh({ actor, period = new Date().toISOString().slice(0, 7) } = {}) {
+  async function scheduleMonthlyRefresh({
+    actor, period = new Date().toISOString().slice(0, 7), includeSourceRevalidate = true,
+  } = {}) {
     const enqueued = [];
     const articles = await repos.articles.list();
     for (const article of articles.filter((a) => a.publication_status === 'published')) {
-      const { job } = await jobs.enqueue('monthly_refresh', { article_id: article.id },
+      const { job } = await jobs.enqueue('monthly_refresh',
+        { schema_version: 1, article_id: article.id, period },
         { idempotencyKey: `monthly_refresh:${article.id}:${period}`, actor });
       enqueued.push(job);
     }
-    const sources = await repos.sources.list();
-    for (const source of sources) {
-      const { job } = await jobs.enqueue('source_revalidate', { source_id: source.id },
-        { idempotencyKey: `source_revalidate:${source.id}:${period}`, actor });
-      enqueued.push(job);
+    if (includeSourceRevalidate) {
+      const sources = await repos.sources.list();
+      for (const source of sources) {
+        const { job } = await jobs.enqueue('source_revalidate',
+          { schema_version: 1, source_id: source.id, period },
+          { idempotencyKey: `source_revalidate:${source.id}:${period}`, actor });
+        enqueued.push(job);
+      }
     }
     return enqueued;
   }

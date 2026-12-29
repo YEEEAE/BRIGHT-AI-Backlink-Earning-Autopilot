@@ -24,6 +24,10 @@ function matchesCondition(row, cond) {
       case 'lte': return actual !== null && actual !== undefined && actual <= value;
       case 'isNull': return actual === null || actual === undefined;
       case 'notNull': return actual !== null && actual !== undefined;
+      case 'ltColumn': return actual !== null && actual !== undefined && row[value] !== null && row[value] !== undefined && actual < row[value];
+      case 'lteColumn': return actual !== null && actual !== undefined && row[value] !== null && row[value] !== undefined && actual <= row[value];
+      case 'gtColumn': return actual !== null && actual !== undefined && row[value] !== null && row[value] !== undefined && actual > row[value];
+      case 'gteColumn': return actual !== null && actual !== undefined && row[value] !== null && row[value] !== undefined && actual >= row[value];
       case 'domainOrSubdomain':
         return typeof actual === 'string'
           && (actual === value || String(value).endsWith(`.${actual}`));
@@ -76,13 +80,76 @@ function restoreTables(store, snapshot) {
 }
 
 export function createMemoryAdapter({ now = () => new Date(), store = new Store({ now }) } = {}) {
+  // Transactions are serialized so concurrent workers see the same isolation
+  // guarantees as PostgreSQL row locks (claiming/leasing tests rely on it).
+  let txChain = Promise.resolve();
+  const serialize = (fn) => {
+    const run = txChain.then(fn, fn);
+    txChain = run.then(() => undefined, () => undefined);
+    return run;
+  };
   const txView = () => Object.create(adapter, { inTransaction: { value: true } });
 
   const base = {
     kind: 'memory',
     inTransaction: false,
     async insert(table, fields) { return store.insert(table, fields); },
+    async insertIfAbsent(table, fields, conflictColumns = []) {
+      return store.insertIfAbsent(table, fields, conflictColumns);
+    },
     async update(table, id, patch) { return store.update(table, id, patch); },
+    async updateWhere(table, where = [], patch = {}) {
+      if (['research_verification_logs', 'audit_logs', 'backlink_checks',
+        'evidence_records', 'outbox_event_history'].includes(table)) {
+        throw err.forbidden(`${table} is append-only`);
+      }
+      const rows = store.all(table).filter((row) => matchesWhere(row, where));
+      const updated = [];
+      for (const row of rows) {
+        updated.push(store.update(table, row.id, patch));
+      }
+      return updated;
+    },
+    async claimOne(table, { where = [], orderBy = [], set = {}, increment = {} } = {}) {
+      if (['research_verification_logs', 'audit_logs', 'backlink_checks',
+        'evidence_records', 'outbox_event_history'].includes(table)) {
+        throw err.forbidden(`${table} is append-only`);
+      }
+      const matches = sortRows(store.all(table).filter((row) => matchesWhere(row, where)), orderBy);
+      const row = matches[0];
+      if (!row) return null;
+      const patch = { ...set };
+      for (const [col, amount] of Object.entries(increment || {})) {
+        patch[col] = (row[col] ?? 0) + amount;
+      }
+      return store.update(table, row.id, patch);
+    },
+    async incrementRateLimit({ key, scope, windowStart, now: at = now() }) {
+      const existing = store.findOne('rate_limit_buckets', (r) => r.bucket_key === key);
+      const ts = at.toISOString();
+      if (existing) {
+        const updated = store.update('rate_limit_buckets', existing.id, {
+          count: existing.count + 1, updated_at: ts,
+        });
+        return { count: updated.count, window_start: updated.window_start };
+      }
+      const created = store.insert('rate_limit_buckets', {
+        bucket_key: key, scope, window_start: windowStart.toISOString(), count: 1,
+        created_at: ts, updated_at: ts,
+      });
+      return { count: created.count, window_start: created.window_start };
+    },
+    async cleanupRateLimit({ before }) {
+      const cutoff = before.toISOString();
+      let removed = 0;
+      for (const [id, row] of [...store.tables.rate_limit_buckets.entries()]) {
+        if (String(row.window_start) < cutoff) {
+          store.tables.rate_limit_buckets.delete(id);
+          removed += 1;
+        }
+      }
+      return removed;
+    },
     async delete(table, id) { return store.delete(table, id); },
     async get(table, id) { return store.get(table, id); },
     async select(table, { where = [], orderBy = [], limit = null, offset = 0 } = {}) {
@@ -131,22 +198,26 @@ export function createMemoryAdapter({ now = () => new Date(), store = new Store(
     },
     async withTenantTransaction(tenantId, fn) {
       if (!tenantId) throw err.validation('tenantId is required');
-      const snapshot = snapshotTables(store);
-      try {
-        return await fn(txView());
-      } catch (e) {
-        restoreTables(store, snapshot);
-        throw e;
-      }
+      return serialize(async () => {
+        const snapshot = snapshotTables(store);
+        try {
+          return await fn(txView());
+        } catch (e) {
+          restoreTables(store, snapshot);
+          throw e;
+        }
+      });
     },
     async withTransaction(fn) {
-      const snapshot = snapshotTables(store);
-      try {
-        return await fn(txView());
-      } catch (e) {
-        restoreTables(store, snapshot);
-        throw e;
-      }
+      return serialize(async () => {
+        const snapshot = snapshotTables(store);
+        try {
+          return await fn(txView());
+        } catch (e) {
+          restoreTables(store, snapshot);
+          throw e;
+        }
+      });
     },
     async authenticateApiKey(keyHash) {
       if (!keyHash) return null;
@@ -162,6 +233,7 @@ export function createMemoryAdapter({ now = () => new Date(), store = new Store(
       }
       return null;
     },
+    async ping() { return { ok: true, latency_ms: 0 }; },
     async close() { /* nothing to close */ },
     rawStore: store,
   };

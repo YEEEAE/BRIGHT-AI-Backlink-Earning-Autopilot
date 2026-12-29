@@ -187,7 +187,39 @@ export async function runMigrations({
 
 // Guard: never allow a test/migration command to touch the production
 // database. Requires AUTOPILOT_TEST_DATABASE_URL, a "test" database name,
-// non-production environment and mismatch with any configured production URL.
+// non-production environment and mismatch with ANY configured database URL
+// (AUTOPILOT_DATABASE_URL, AUTOPILOT_TEST_DATABASE_URL, DATABASE_URL,
+// DATABASE_URL_UNPOOLED). Comparison ignores the username and protocol alias
+// (postgres:// vs postgresql://) and rejects the same host+database even when
+// the credentials differ.
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+function canonicalHost(rawHost) {
+  const h = String(rawHost || '').toLowerCase().replace(/\.+$/, '');
+  const bare = h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h;
+  if (LOOPBACK_HOSTS.has(h) || LOOPBACK_HOSTS.has(bare)) return 'loopback';
+  return bare;
+}
+
+function parseDatabaseUrl(rawUrl, errorCodeForInvalid) {
+  let parsed;
+  try { parsed = new URL(rawUrl); } catch {
+    throw new MigrationError(errorCodeForInvalid, 'database URL is not a valid URL');
+  }
+  if (!['postgres:', 'postgresql:'].includes(parsed.protocol)) {
+    throw new MigrationError(errorCodeForInvalid, 'database URL must use postgres:// or postgresql://');
+  }
+  const dbName = decodeURIComponent(parsed.pathname.replace(/^\//, ''));
+  return {
+    parsed,
+    protocol: 'postgres',
+    host: canonicalHost(parsed.hostname),
+    port: parsed.port || '5432',
+    dbName,
+    dbKey: dbName.toLowerCase(),
+  };
+}
+
 export function assertIsolatedTestDatabase(rawUrl, env = process.env) {
   if (!rawUrl) {
     throw new MigrationError('TEST_DB_URL_REQUIRED', 'AUTOPILOT_TEST_DATABASE_URL is required; refusing to run without an isolated test database');
@@ -195,31 +227,37 @@ export function assertIsolatedTestDatabase(rawUrl, env = process.env) {
   if (env.NODE_ENV === 'production') {
     throw new MigrationError('TEST_DB_PRODUCTION_REFUSED', 'refusing test database operations with NODE_ENV=production');
   }
-  let parsed;
-  try { parsed = new URL(rawUrl); } catch {
-    throw new MigrationError('TEST_DB_URL_INVALID', 'AUTOPILOT_TEST_DATABASE_URL is not a valid URL');
+  const target = parseDatabaseUrl(rawUrl, 'TEST_DB_URL_INVALID');
+  if (!/test/i.test(target.dbName)) {
+    throw new MigrationError('TEST_DB_NAME_REFUSED', `test database name "${target.dbName}" must contain "test"`);
   }
-  if (!['postgres:', 'postgresql:'].includes(parsed.protocol)) {
-    throw new MigrationError('TEST_DB_URL_INVALID', 'test database URL must use postgres:// or postgresql://');
-  }
-  const normalize = (u) => {
-    const p = new URL(u);
-    return `${p.protocol}//${p.hostname}:${p.port || '5432'}/${p.pathname.replace(/^\//, '')}`;
-  };
-  const protectedUrls = [env.DATABASE_URL, env.DATABASE_URL_UNPOOLED].filter(Boolean);
-  for (const protectedUrl of protectedUrls) {
-    let p;
-    try { p = new URL(protectedUrl); } catch { continue; }
-    if (normalize(protectedUrl) === normalize(rawUrl)) {
-      throw new MigrationError('TEST_DB_PRODUCTION_REFUSED', 'test database URL matches a configured production database URL');
+
+  // Every configured database URL is protected, including the test URL itself
+  // when it was pointed at a production URL.
+  const protectedEnvNames = [
+    'AUTOPILOT_DATABASE_URL', 'AUTOPILOT_TEST_DATABASE_URL',
+    'DATABASE_URL', 'DATABASE_URL_UNPOOLED',
+  ];
+  for (const name of protectedEnvNames) {
+    const protectedUrl = env[name];
+    if (!protectedUrl) continue;
+    // The configured test URL is the expected target when it is the argument;
+    // it is still validated against every production URL below.
+    if (name === 'AUTOPILOT_TEST_DATABASE_URL' && protectedUrl === rawUrl) continue;
+    let other;
+    try { other = parseDatabaseUrl(protectedUrl, 'TEST_DB_PRODUCTION_REFUSED'); } catch {
+      continue; // malformed unrelated env value is not a usable target
     }
-    if (p.hostname === parsed.hostname && p.pathname === parsed.pathname) {
-      throw new MigrationError('TEST_DB_PRODUCTION_REFUSED', 'test database points at the same host and database as production');
+    const sameHostAndDb = other.host === target.host && other.dbKey === target.dbKey;
+    const sameNormalized = other.host === target.host
+      && other.port === target.port && other.dbKey === target.dbKey;
+    if (sameHostAndDb || sameNormalized) {
+      throw new MigrationError(
+        'TEST_DB_PRODUCTION_REFUSED',
+        `test database URL matches configured ${name} (same host and database)`,
+        { matched_env: name },
+      );
     }
   }
-  const dbName = decodeURIComponent(parsed.pathname.replace(/^\//, ''));
-  if (!/test/i.test(dbName)) {
-    throw new MigrationError('TEST_DB_NAME_REFUSED', `test database name "${dbName}" must contain "test"`);
-  }
-  return parsed;
+  return target.parsed;
 }

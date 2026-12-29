@@ -17,10 +17,15 @@ export const TENANT_TABLES = [
   'evidence_records', 'tenant_actors', 'actor_api_keys',
   'outbox_events', 'outbox_event_history',
 ];
-export const TABLES = ['tenants', ...TENANT_TABLES];
+// P05 platform-level tables (not tenant-owned): worker heartbeats and hashed
+// rate-limit buckets. They carry no tenant data or personal identifiers.
+export const PLATFORM_TABLES = ['worker_heartbeats', 'rate_limit_buckets'];
+export const TABLES = ['tenants', ...TENANT_TABLES, ...PLATFORM_TABLES];
 
 const UNIQUE = {
   tenants: [['slug']],
+  worker_heartbeats: [['worker_id']],
+  rate_limit_buckets: [['bucket_key']],
   research_topics: [['tenant_id', 'slug']],
   research_source_registry: [['tenant_id', 'domain']],
   research_sources: [['tenant_id', 'canonical_url'], ['tenant_id', 'content_fingerprint']],
@@ -127,6 +132,28 @@ export class Store {
     this.tables[table].set(row.id, row);
     return structuredClone(row);
   }
+  // Atomic idempotent insert equivalent to PostgreSQL
+  // INSERT ... ON CONFLICT (cols) DO NOTHING RETURNING *. Returning the
+  // existing row (instead of throwing) lets enqueue logic inspect the payload
+  // without aborting the surrounding transaction.
+  insertIfAbsent(table, fields, conflictColumns = []) {
+    if (!Array.isArray(conflictColumns) || conflictColumns.length === 0) {
+      throw err.validation('insertIfAbsent requires conflict columns');
+    }
+    if (!this.tables[table]) throw err.validation(`${table} is not a known table`);
+    for (const col of conflictColumns) {
+      if (fields?.[col] === undefined || fields?.[col] === null) {
+        // A null conflict key never conflicts; fall through to the normal insert.
+        return { row: this.insert(table, fields), inserted: true };
+      }
+    }
+    for (const existing of this.tables[table].values()) {
+      if (conflictColumns.every((col) => existing[col] === fields[col])) {
+        return { row: structuredClone(existing), inserted: false };
+      }
+    }
+    return { row: this.insert(table, fields), inserted: true };
+  }
   update(table, id, patch) {
     if (APPEND_ONLY.has(table)) throw err.forbidden(`${table} is append-only`);
     const current = this.tables[table].get(id);
@@ -228,6 +255,33 @@ export function scopedStore(adapter, tenantId) {
       assertTenantTable(table);
       const full = [['tenant_id', 'eq', tenantId], ...where];
       return op((tx) => tx.deleteWhere(table, full));
+    },
+    async insertIfAbsent(table, fields, conflictColumns = []) {
+      assertTenantTable(table);
+      if (fields?.tenant_id !== undefined && fields?.tenant_id !== null && fields.tenant_id !== tenantId) {
+        throw err.forbidden('cross-tenant insert refused');
+      }
+      const row = { ...fields, tenant_id: tenantId };
+      const conflict = Array.isArray(conflictColumns) && conflictColumns.includes('tenant_id')
+        ? conflictColumns
+        : ['tenant_id', ...(conflictColumns || [])];
+      return op((tx) => tx.insertIfAbsent(table, row, conflict));
+    },
+    async updateWhere(table, where = [], patch) {
+      assertTenantTable(table);
+      if (patch?.tenant_id !== undefined && patch?.tenant_id !== null && patch.tenant_id !== tenantId) {
+        throw err.forbidden('changing tenant_id is refused');
+      }
+      const clean = { ...patch };
+      delete clean.id;
+      delete clean.tenant_id;
+      const full = [['tenant_id', 'eq', tenantId], ...(where || [])];
+      return op((tx) => tx.updateWhere(table, full, clean));
+    },
+    async claimOne(table, options = {}) {
+      assertTenantTable(table);
+      const where = [['tenant_id', 'eq', tenantId], ...(options.where || [])];
+      return op((tx) => tx.claimOne(table, { ...options, where }));
     },
     async transaction(fn) {
       if (adapter.inTransaction) throw err.conflict('nested transactions are not supported');

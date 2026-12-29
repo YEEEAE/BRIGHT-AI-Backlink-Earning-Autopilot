@@ -95,7 +95,15 @@ export function createDiscoveryService({ repos, fetcher }) {
       metadata: { ...source.metadata, final_url: fetched.finalUrl, text_length: fetched.text.length },
     });
     const candidates = [];
+    // Re-ingest must be idempotent: candidates already stored for this source
+    // (same excerpt/value/name) are skipped instead of creating duplicates.
+    const existing = await repos.statistics.bySource(sourceId);
+    const seen = new Set(existing.map((s) => `${s.metric_name}|${s.metric_value}|${s.source_excerpt}`));
+    let skippedDuplicates = 0;
     for (const c of detectCandidates(fetched.text)) {
+      const key = `${c.metric_name}|${c.metric_value}|${c.source_excerpt}`;
+      if (seen.has(key)) { skippedDuplicates += 1; continue; }
+      seen.add(key);
       candidates.push(await repos.statistics.create({
         topic_id: topicId,
         source_id: sourceId,
@@ -107,8 +115,13 @@ export function createDiscoveryService({ repos, fetcher }) {
         ...c,
       }));
     }
-    await repos.log('source', sourceId, 'ingest', actor, 'ok', { candidates: candidates.length });
-    return { source: await repos.sources.byId(sourceId), candidates, text: fetched.text };
+    await repos.log('source', sourceId, 'ingest', actor, 'ok', {
+      candidates: candidates.length, skipped_duplicates: skippedDuplicates,
+    });
+    return {
+      source: await repos.sources.byId(sourceId), candidates,
+      skipped_duplicates: skippedDuplicates, text: fetched.text,
+    };
   }
 
   return { registerDomain, registerSource, ingestSource };

@@ -8,6 +8,7 @@
 // PHASE 05.
 import { createHash } from 'node:crypto';
 import { err } from './errors.mjs';
+import { computeBackoffMs } from './retry-policy.mjs';
 
 export const OUTBOX_STATUSES = ['pending', 'processing', 'completed', 'dead'];
 
@@ -75,7 +76,8 @@ function dedupeResult(existing, fields) {
   return { event: existing, deduplicated: true };
 }
 
-export function createOutboxService({ store, now = () => new Date() }) {
+export function createOutboxService({ store, now = () => new Date(), retry = {} } = {}) {
+  const backoffMsFor = (attempts) => computeBackoffMs(attempts, retry);
   const runAtomic = (fn) => {
     if (store.inTransaction) return fn(store);
     return store.transaction((tx) => fn(tx));
@@ -95,39 +97,28 @@ export function createOutboxService({ store, now = () => new Date() }) {
   async function enqueue(input) {
     const fields = normalizeInput(input, now);
     return runAtomic(async (tx) => {
-      const [existing] = await tx.select('outbox_events', {
-        where: [['idempotency_key', 'eq', fields.idempotency_key]],
-        limit: 1,
-      });
-      if (existing) return dedupeResult(existing, fields);
-      let event;
-      try {
-        event = await tx.insert('outbox_events', {
-          event_type: fields.event_type,
-          aggregate_type: fields.aggregate_type,
-          aggregate_id: fields.aggregate_id,
-          idempotency_key: fields.idempotency_key,
-          payload: fields.payload,
-          payload_hash: fields.payload_hash,
-          status: 'pending',
-          attempts: 0,
-          max_attempts: fields.max_attempts,
-          run_after: fields.run_after,
-          locked_by: null,
-          lease_expires_at: null,
-          last_error: null,
-          completed_at: null,
-        });
-      } catch (e) {
-        if (e.code === 'CONFLICT') {
-          const [again] = await tx.select('outbox_events', {
-            where: [['idempotency_key', 'eq', fields.idempotency_key]],
-            limit: 1,
-          });
-          if (again) return dedupeResult(again, fields);
-        }
-        throw e;
-      }
+      // Atomic idempotent insert: no SELECT-then-INSERT race, and a duplicate
+      // never leaves the PostgreSQL transaction in an aborted state.
+      const { row: event, inserted } = await tx.insertIfAbsent('outbox_events', {
+        event_type: fields.event_type,
+        aggregate_type: fields.aggregate_type,
+        aggregate_id: fields.aggregate_id,
+        idempotency_key: fields.idempotency_key,
+        payload: fields.payload,
+        payload_hash: fields.payload_hash,
+        status: 'pending',
+        attempts: 0,
+        max_attempts: fields.max_attempts,
+        run_after: fields.run_after,
+        locked_by: null,
+        lease_expires_at: null,
+        last_error: null,
+        completed_at: null,
+        started_at: null,
+        finished_at: null,
+        last_error_code: null,
+      }, ['tenant_id', 'idempotency_key']);
+      if (!inserted) return dedupeResult(event, fields);
       await recordHistory(tx, event, 'enqueued', null, 'pending', fields.actor, {
         event_type: fields.event_type,
         idempotency_key: fields.idempotency_key,
@@ -136,100 +127,160 @@ export function createOutboxService({ store, now = () => new Date() }) {
     });
   }
 
-  async function claim(workerId, { leaseMs = 60_000, limit = 5 } = {}) {
+  async function claim(workerId, {
+    leaseMs = 60_000, limit = 5, eventTypes = null, retryable = true, actor = null,
+  } = {}) {
     if (!workerId) throw err.validation('workerId is required');
+    if (eventTypes !== null && (!Array.isArray(eventTypes) || eventTypes.length === 0)) return null;
     return runAtomic(async (tx) => {
       const t = now();
       const nowIso = t.toISOString();
-      const candidates = await tx.select('outbox_events', {
-        where: [
-          ['status', 'in', ['pending', 'processing']],
-          {
-            any: [
-              { all: [['status', 'eq', 'pending'], ['run_after', 'lte', nowIso]] },
-              { all: [['status', 'eq', 'processing'], ['lease_expires_at', 'lte', nowIso]] },
-            ],
-          },
-        ],
-        orderBy: [['run_after', 'asc'], ['created_at', 'asc']],
-        limit,
+      const baseWhere = [
+        ['status', 'in', ['pending', 'processing']],
+        ['attempts', 'ltColumn', 'max_attempts'],
+        ['run_after', 'lte', nowIso],
+        {
+          any: [
+            { all: [['status', 'eq', 'pending']] },
+            { all: [['status', 'eq', 'processing'], ['lease_expires_at', 'lte', nowIso]] },
+          ],
+        },
+      ];
+      if (Array.isArray(eventTypes)) baseWhere.push(['event_type', 'in', eventTypes]);
+
+      // Dead-letter rows whose lease expired after spending their last attempt.
+      const exhausted = await tx.updateWhere('outbox_events', [
+        ['status', 'eq', 'processing'],
+        ['lease_expires_at', 'lte', nowIso],
+        ['attempts', 'gteColumn', 'max_attempts'],
+      ], {
+        status: 'dead',
+        locked_by: null,
+        lease_expires_at: null,
+        last_error: 'lease expired after max attempts',
+        last_error_code: 'LEASE_EXPIRED_MAX_ATTEMPTS',
+        finished_at: nowIso,
       });
-      for (const event of candidates) {
-        if (event.status === 'processing' && event.attempts >= event.max_attempts) {
-          const dead = await tx.update('outbox_events', event.id, {
-            status: 'dead', locked_by: null, lease_expires_at: null,
-            last_error: event.last_error || 'lease expired after max attempts',
-          });
-          await recordHistory(tx, dead, 'dead_letter', 'processing', 'dead', workerId, {
-            reason: 'lease expired after max attempts', attempts: event.attempts,
-          });
-          continue;
-        }
-        const updated = await tx.update('outbox_events', event.id, {
+      for (const dead of exhausted) {
+        await recordHistory(tx, dead, 'dead_letter', 'processing', 'dead', actor || workerId, {
+          reason: 'lease expired after max attempts', attempts: dead.attempts,
+        });
+      }
+
+      // The limit parameter is honored by claiming one row per call: callers
+      // loop until null. Atomicity comes from FOR UPDATE SKIP LOCKED.
+      const claimed = await tx.claimOne('outbox_events', {
+        where: baseWhere,
+        orderBy: [['run_after', 'asc'], ['created_at', 'asc']],
+        set: {
           status: 'processing',
           locked_by: workerId,
           lease_expires_at: new Date(t.getTime() + leaseMs).toISOString(),
-          attempts: event.attempts + 1,
-        });
-        await recordHistory(tx, updated, 'processing', event.status, 'processing', workerId, {
-          attempts: updated.attempts,
-        });
-        return updated;
-      }
-      return null;
+          started_at: nowIso,
+        },
+        increment: { attempts: 1 },
+      });
+      if (!claimed) return null;
+      await recordHistory(tx, claimed, 'processing', claimed.attempts > 1 ? 'processing' : 'pending',
+        'processing', workerId, { attempts: claimed.attempts });
+      return claimed;
     });
   }
 
-  async function complete(eventId, { workerId, actor = 'system' } = {}) {
+  function leaseCondition(eventId, workerId, attempt, nowIso) {
+    const where = [
+      ['id', 'eq', eventId],
+      ['status', 'eq', 'processing'],
+      ['locked_by', 'eq', workerId],
+      ['lease_expires_at', 'gt', nowIso],
+    ];
+    if (attempt !== undefined && attempt !== null) where.push(['attempts', 'eq', attempt]);
+    return where;
+  }
+
+  async function renew(eventId, { workerId, attempt = null, leaseMs = 60_000 } = {}) {
     if (!workerId) throw err.validation('workerId is required');
     return runAtomic(async (tx) => {
-      const event = await tx.get('outbox_events', eventId);
-      if (!event) throw err.notFound('outbox event');
-      if (event.status !== 'processing') {
-        throw err.conflict(`outbox event in ${event.status} cannot be completed`);
+      const t = now();
+      const rows = await tx.updateWhere('outbox_events',
+        leaseCondition(eventId, workerId, attempt, t.toISOString()), {
+          lease_expires_at: new Date(t.getTime() + leaseMs).toISOString(),
+        });
+      if (!rows.length) {
+        const existing = await tx.get('outbox_events', eventId);
+        if (!existing) throw err.notFound('outbox event');
+        throw err.conflict('outbox event lease is no longer owned by this worker');
       }
-      if (event.locked_by !== workerId) throw err.conflict('outbox event lease held by another worker');
-      const updated = await tx.update('outbox_events', eventId, {
-        status: 'completed',
-        completed_at: now().toISOString(),
-        locked_by: null,
-        lease_expires_at: null,
-      });
+      return rows[0];
+    });
+  }
+
+  async function complete(eventId, { workerId, attempt = null, actor = 'system' } = {}) {
+    if (!workerId) throw err.validation('workerId is required');
+    return runAtomic(async (tx) => {
+      const t = now();
+      const rows = await tx.updateWhere('outbox_events',
+        leaseCondition(eventId, workerId, attempt, t.toISOString()), {
+          status: 'completed',
+          completed_at: t.toISOString(),
+          finished_at: t.toISOString(),
+          locked_by: null,
+          lease_expires_at: null,
+        });
+      if (!rows.length) {
+        const existing = await tx.get('outbox_events', eventId);
+        if (!existing) throw err.notFound('outbox event');
+        throw err.conflict(`outbox event lease held by another worker or expired (event in ${existing.status})`);
+      }
+      const updated = rows[0];
       await recordHistory(tx, updated, 'completed', 'processing', 'completed', actor, {});
       return updated;
     });
   }
 
-  async function fail(eventId, { workerId, error, actor = 'system' } = {}) {
+  async function fail(eventId, {
+    workerId, attempt = null, error, errorCode = null, retryable = true, actor = 'system',
+  } = {}) {
     if (!workerId) throw err.validation('workerId is required');
     return runAtomic(async (tx) => {
+      const t = now();
+      const tIso = t.toISOString();
       const event = await tx.get('outbox_events', eventId);
       if (!event) throw err.notFound('outbox event');
-      if (event.locked_by !== workerId) throw err.conflict('outbox event lease held by another worker');
       const lastError = String(error?.message || error || 'unknown error').slice(0, 500);
-      if (event.attempts >= event.max_attempts) {
-        const dead = await tx.update('outbox_events', eventId, {
-          status: 'dead',
-          locked_by: null,
-          lease_expires_at: null,
-          last_error: lastError,
-        });
-        await recordHistory(tx, dead, 'dead_letter', event.status, 'dead', actor, {
-          attempts: event.attempts, error: lastError,
-        });
-        return dead;
+      const dead = !retryable || event.attempts >= event.max_attempts;
+      const rows = await tx.updateWhere('outbox_events',
+        leaseCondition(eventId, workerId, attempt, tIso),
+        dead
+          ? {
+            status: 'dead',
+            locked_by: null,
+            lease_expires_at: null,
+            last_error: lastError,
+            last_error_code: errorCode || (retryable ? 'MAX_ATTEMPTS_REACHED' : 'NON_RETRYABLE'),
+            finished_at: tIso,
+          }
+          : {
+            status: 'pending',
+            locked_by: null,
+            lease_expires_at: null,
+            last_error: lastError,
+            last_error_code: errorCode || 'RETRYABLE',
+            run_after: new Date(t.getTime() + backoffMsFor(event.attempts)).toISOString(),
+          });
+      if (!rows.length) {
+        throw err.conflict('outbox event lease held by another worker or expired');
       }
-      const backoffMs = Math.min(2 ** event.attempts * 1000, 3_600_000);
-      const updated = await tx.update('outbox_events', eventId, {
-        status: 'pending',
-        locked_by: null,
-        lease_expires_at: null,
-        last_error: lastError,
-        run_after: new Date(now().getTime() + backoffMs).toISOString(),
-      });
-      await recordHistory(tx, updated, 'retry_scheduled', event.status, 'pending', actor, {
-        attempts: event.attempts, error: lastError,
-      });
+      const updated = rows[0];
+      if (dead) {
+        await recordHistory(tx, updated, 'dead_letter', 'processing', 'dead', actor, {
+          attempts: event.attempts, error: lastError, error_code: updated.last_error_code,
+        });
+      } else {
+        await recordHistory(tx, updated, 'retry_scheduled', 'processing', 'pending', actor, {
+          attempts: event.attempts, error: lastError, error_code: updated.last_error_code,
+        });
+      }
       return updated;
     });
   }
@@ -237,6 +288,7 @@ export function createOutboxService({ store, now = () => new Date() }) {
   return {
     enqueue,
     claim,
+    renew,
     complete,
     fail,
     byId: (id) => store.get('outbox_events', id),

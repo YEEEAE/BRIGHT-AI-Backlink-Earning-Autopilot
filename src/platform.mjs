@@ -27,6 +27,8 @@ import { createOpportunityService } from './modules/opportunities.mjs';
 import { createOutreachService } from './modules/outreach.mjs';
 import { createMonitoringService } from './modules/monitoring.mjs';
 import { createBrightAiClient } from './modules/brightai-client.mjs';
+import { createJobHandlers } from './worker/handlers.mjs';
+import { createReadiness } from './worker/readiness.mjs';
 
 function defaultAdapter(config, now) {
   if (config.databaseUrl) {
@@ -59,9 +61,12 @@ export function createPlatform({
     config, fetcher, brightAi,
     adapter: db,
     storageKind: db.kind,
-    createTenant, listTenants, tenant, createActor, listActors,
+    createTenant, listTenants, listActiveTenants, tenant, createActor, listActors,
     issueApiKey, revokeApiKey, authenticateApiKey, close,
   };
+  const readiness = createReadiness({ platform, config, now });
+  platform.readiness = () => readiness.snapshot();
+  platform.metrics = () => readiness.metrics();
 
   function buildTenantContext(tenantId, tenantRow, scoped) {
     const audit = (entityType, entityId, action, actor, result, details = {}) =>
@@ -69,30 +74,30 @@ export function createPlatform({
         entity_type: entityType, entity_id: String(entityId), action, actor, result, details,
       });
     const repos = createRepositories(scoped);
-    const outbox = createOutboxService({ store: scoped, now });
+    const outbox = createOutboxService({
+      store: scoped,
+      now,
+      retry: {
+        baseMs: config.jobRetryBaseMs ?? 1000,
+        maxMs: config.jobRetryMaxMs ?? 3_600_000,
+        jitter: config.jobRetryJitter ?? 0.2,
+      },
+    });
     const discovery = createDiscoveryService({ repos, fetcher });
     const extraction = createExtractionService({
       repos, config, provider: provider ?? createAiProvider({ config, fetchImpl }),
     });
     const verification = createVerificationService({ repos, fetcher });
     const articles = createArticleService({ repos, config });
-    const jobs = createJobService({ repos, config });
+    const jobs = createJobService({ repos, config, now });
     const refresh = createRefreshService({ repos, fetcher, jobs, verification });
     const opportunities = createOpportunityService({ store: scoped, audit });
     const outreach = createOutreachService({ store: scoped, config, audit, sender, opportunities });
     const monitoring = createMonitoringService({ store: scoped, fetcher, audit });
 
-    const jobHandlers = {
-      discover: async (p) => discovery.registerSource(p.source, p.actor || 'job'),
-      ingest: async (p) => discovery.ingestSource(p.source_id, { topicId: p.topic_id, actor: p.actor || 'job' }),
-      extract: async (p) => extraction.extractFromSource(p.source_id,
-        { topicId: p.topic_id, actor: p.actor || 'job', sourceText: p.source_text }),
-      verify: async (p) => verification.verifyStatistic(p.statistic_id, { actor: p.actor || 'job' }),
-      generate_article: async (p) => articles.generateArticle(p.topic_id, { actor: p.actor || 'job' }),
-      monthly_refresh: async (p) => refresh.scheduleMonthlyRefresh({ actor: p.actor || 'job' }),
-      source_revalidate: async (p) => refresh.revalidateSource(p.source_id, { actor: p.actor || 'refresh' }),
-      backlink_check: async (p) => monitoring.check(p.backlink_id, { actor: p.actor || 'job' }),
-    };
+    const jobHandlers = createJobHandlers({
+      discovery, extraction, verification, articles, refresh, monitoring, repos,
+    });
 
     async function health() {
       const statGroups = await scoped.countGroups('research_statistics', { columns: ['verification_status'] });
@@ -148,6 +153,10 @@ export function createPlatform({
 
   async function listTenants() {
     return db.select('tenants', { orderBy: [['created_at', 'asc']] });
+  }
+
+  async function listActiveTenants() {
+    return (await listTenants()).filter((tenant) => tenant.status === 'active');
   }
 
   async function tenant(tenantId) {

@@ -217,8 +217,16 @@ export function createRepositories(store) {
     jobs: {
       create: (f) => store.insert('research_jobs', {
         status: 'queued', attempts: 0, locked_by: null, lease_expires_at: null,
-        last_error: null, payload: {}, ...f,
+        last_error: null, started_at: null, finished_at: null, last_error_code: null,
+        payload: {}, ...f,
       }),
+      createIdempotent: (f) => store.insertIfAbsent('research_jobs', {
+        status: 'queued', attempts: 0, locked_by: null, lease_expires_at: null,
+        last_error: null, started_at: null, finished_at: null, last_error_code: null,
+        payload: {}, ...f,
+      }, ['tenant_id', 'idempotency_key']),
+      updateWhere: (where, patch) => store.updateWhere('research_jobs', where, patch),
+      claimOne: (options) => store.claimOne('research_jobs', options),
       byId: (id) => store.get('research_jobs', id),
       byIdempotencyKey: async (key) => (await store.select('research_jobs', {
         where: [['idempotency_key', 'eq', key]], limit: 1,

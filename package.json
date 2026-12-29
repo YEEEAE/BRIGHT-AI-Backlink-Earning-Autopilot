@@ -9,8 +9,9 @@
   },
   "scripts": {
     "start": "node src/api/server.mjs",
+    "worker": "node src/worker/main.mjs",
     "test": "node --test test/*.test.mjs",
-    "check": "node --check src/platform.mjs && node --check src/api/server.mjs && node --test test/*.test.mjs"
+    "check": "node --check src/platform.mjs && node --check src/api/server.mjs && node --check src/worker/main.mjs && node --test test/*.test.mjs"
   },
   "dependencies": {
     "pg": "8.23.1"

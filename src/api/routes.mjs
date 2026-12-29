@@ -5,13 +5,23 @@
 // audits/approvals is the authenticated human identity, never a hardcoded
 // 'operator' string and never the system worker identity.
 import { err } from '../core/errors.mjs';
-import { RateLimiter, tokenMatches } from '../core/security.mjs';
+import { tokenMatches } from '../core/security.mjs';
+import { createRateLimiter } from '../core/rate-limit.mjs';
 import { pagination, pageResult, validateTopic } from '../core/schema.mjs';
 import { assertCan } from '../core/rbac.mjs';
 
 export function createRouter(platform) {
   const { config } = platform;
-  const limiter = new RateLimiter({ perMinute: config.rateLimitPerMinute });
+  const limiter = createRateLimiter({
+    adapter: platform.adapter,
+    windowMs: 60_000,
+    limits: {
+      public: config.rateLimitPerMinute,
+      tenant: config.rateLimitTenantPerMinute,
+      actor: config.rateLimitActorPerMinute,
+    },
+    trustedProxies: config.trustedProxies || [],
+  });
 
   function bearer(headers) {
     const value = headers.authorization || headers.Authorization || '';
@@ -36,8 +46,13 @@ export function createRouter(platform) {
     assertCan(identity.role, permission);
   }
 
-  async function handle({ method, path, query = {}, headers = {}, body = {} }) {
-    limiter.check(headers['x-forwarded-for'] || 'local');
+  async function handle({
+    method, path, query = {}, headers = {}, body = {}, remoteAddress = null,
+  }) {
+    // Public limit uses the socket peer address unless it is an explicitly
+    // trusted proxy; client-supplied X-Forwarded-For is never trusted directly.
+    const clientIp = limiter.resolveClientIp({ headers, remoteAddress });
+    await limiter.checkPublic({ ip: clientIp });
     const seg = path.split('/').filter(Boolean); // ['api', ...]
     if (seg[0] !== 'api') throw err.notFound('route');
     const rest = seg.slice(1);
@@ -51,6 +66,16 @@ export function createRouter(platform) {
           storage_adapter: platform.storageKind,
         },
       };
+    }
+
+    if (method === 'GET' && rest.join('/') === 'ready') {
+      const snapshot = await platform.readiness();
+      return { status: snapshot.ready ? 200 : 503, json: snapshot };
+    }
+
+    if (method === 'GET' && rest.join('/') === 'metrics') {
+      requirePlatformAdmin(headers);
+      return { status: 200, json: await platform.metrics() };
     }
 
     // ---- Platform-admin routes (protected provisioning, never public) ----
@@ -88,6 +113,11 @@ export function createRouter(platform) {
     if (headerTenant !== identity.tenant_id) {
       throw err.forbidden('API key is not authorized for the requested tenant');
     }
+    // Tenant and actor limits are keyed by authenticated, database-backed
+    // identifiers (not client-supplied headers), so they cannot be spoofed by
+    // rotating X-Tenant-Id or creating fake actors.
+    await limiter.checkTenant({ tenantId: identity.tenant_id });
+    await limiter.checkActor({ actorId: identity.actor_id });
     const ctx = await platform.tenant(identity.tenant_id);
     const actor = identity.actor_name;
     const [resource, id, action] = rest;
