@@ -4,6 +4,7 @@
 // checks are append-only history.
 import { err } from '../core/errors.mjs';
 import { httpsUrl } from '../core/schema.mjs';
+import { assertSafeUrl } from '../core/security.mjs';
 
 export function parseAnchors(html, baseUrl) {
   const anchors = [];
@@ -43,6 +44,9 @@ function sameTarget(href, targetUrl) {
 export function createMonitoringService({ store, fetcher, audit }) {
   function register(input, { actor }) {
     const source = httpsUrl(String(input?.source_url || ''), 'source_url');
+    // Reject localhost/private/reserved literal destinations at registration;
+    // DNS answers are re-validated and pinned on every actual fetch.
+    assertSafeUrl(source.href, { allowedDomains: null });
     const target = httpsUrl(String(input?.target_url || ''), 'target_url');
     const row = store.insert('backlinks', {
       opportunity_id: input.opportunity_id || null,
@@ -59,7 +63,9 @@ export function createMonitoringService({ store, fetcher, audit }) {
   async function check(id, { actor }) {
     const link = store.get('backlinks', id);
     if (!link) throw err.notFound('backlink');
-    const fetched = await fetcher.fetchText(link.source_url);
+    // Monitoring policy: any public publisher host is allowed (null allowlist),
+    // while private/loopback/link-local/metadata destinations stay blocked.
+    const fetched = await fetcher.fetchText(link.source_url, { allowedDomains: null });
     const now = new Date().toISOString();
     let result;
     if (!fetched.ok || !fetched.html) {

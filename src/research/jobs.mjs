@@ -1,9 +1,14 @@
-// Job queue (spec §3H): idempotency keys, lease locking, retry with
-// exponential backoff, concurrency-safe claim, dead-letter after max attempts.
+// Job queue (spec §3H, P03-05): idempotency keys, lease locking, retry with
+// exponential backoff, dead-letter after max attempts. Status vocabulary is
+// aligned with migrations/0001_tenants_research.sql:
+//   queued -> running -> done
+//   running -> queued (retry) -> ... -> dead (max attempts / expired lease)
 import { err } from '../core/errors.mjs';
 
 export const JOB_TYPES = ['discover', 'ingest', 'extract', 'verify',
   'generate_article', 'monthly_refresh', 'source_revalidate', 'backlink_check'];
+
+export const JOB_STATUSES = ['queued', 'running', 'done', 'dead'];
 
 export function createJobService({ repos, config, now = () => new Date() }) {
   function enqueue(jobType, payload, { idempotencyKey, runAfter = null, actor = 'system' } = {}) {
@@ -22,28 +27,56 @@ export function createJobService({ repos, config, now = () => new Date() }) {
     return { job, deduplicated: false };
   }
 
+  function markDead(job, workerId, reason, errorMessage) {
+    const updated = repos.jobs.update(job.id, {
+      status: 'dead',
+      locked_by: null,
+      lease_expires_at: null,
+      last_error: errorMessage ?? job.last_error ?? reason,
+    });
+    repos.log('job', job.id, 'dead_letter', workerId, 'dead', {
+      attempts: job.attempts, reason,
+    });
+    return updated;
+  }
+
   function claim(workerId) {
     const t = now();
     const candidates = repos.jobs.list()
-      .filter((j) => (j.status === 'queued' || j.status === 'failed')
-        && new Date(j.run_after) <= t
-        && (!j.lease_expires_at || new Date(j.lease_expires_at) <= t))
-      .sort((a, b) => a.run_after.localeCompare(b.run_after));
-    if (!candidates.length) return null;
-    const job = candidates[0];
-    return repos.jobs.update(job.id, {
-      status: 'running',
-      locked_by: workerId,
-      lease_expires_at: new Date(t.getTime() + config.jobLeaseMs).toISOString(),
-      attempts: job.attempts + 1,
-    });
+      .filter((j) => {
+        const leaseFree = !j.lease_expires_at || new Date(j.lease_expires_at) <= t;
+        const runnable = (j.status === 'queued' || j.status === 'running')
+          && new Date(j.run_after) <= t && leaseFree;
+        return runnable;
+      })
+      .sort((a, b) => new Date(a.run_after) - new Date(b.run_after)
+        || String(a.created_at).localeCompare(String(b.created_at)));
+    for (const job of candidates) {
+      if (job.attempts >= job.max_attempts) {
+        // A running job whose lease expired after spending its last attempt,
+        // or any exhausted queued row, goes straight to dead-letter.
+        const reason = job.status === 'running'
+          ? 'lease expired after max attempts'
+          : 'max attempts reached';
+        markDead(job, workerId, reason, job.last_error || reason);
+        continue;
+      }
+      return repos.jobs.update(job.id, {
+        status: 'running',
+        locked_by: workerId,
+        lease_expires_at: new Date(t.getTime() + config.jobLeaseMs).toISOString(),
+        attempts: job.attempts + 1,
+      });
+    }
+    return null;
   }
 
   function complete(jobId, workerId) {
     const job = repos.jobs.byId(jobId);
     if (!job) throw err.notFound('job');
+    if (job.status !== 'running') throw err.conflict(`job in ${job.status} cannot be completed`);
     if (job.locked_by !== workerId) throw err.conflict('job lease held by another worker');
-    return repos.jobs.update(jobId, { status: 'succeeded', locked_by: null, lease_expires_at: null });
+    return repos.jobs.update(jobId, { status: 'done', locked_by: null, lease_expires_at: null });
   }
 
   function fail(jobId, workerId, error) {
@@ -52,15 +85,19 @@ export function createJobService({ repos, config, now = () => new Date() }) {
     if (job.locked_by !== workerId) throw err.conflict('job lease held by another worker');
     const dead = job.attempts >= job.max_attempts;
     const backoffMs = Math.min(2 ** job.attempts * 1000, 3600_000);
+    const lastError = String(error?.message || error).slice(0, 500);
+    if (dead) {
+      return markDead(job, workerId, 'max_attempts_reached', lastError);
+    }
     const updated = repos.jobs.update(jobId, {
-      status: dead ? 'dead' : 'failed',
+      status: 'queued',
       locked_by: null,
       lease_expires_at: null,
-      last_error: String(error?.message || error).slice(0, 500),
+      last_error: lastError,
       run_after: new Date(now().getTime() + backoffMs).toISOString(),
     });
-    repos.log('job', jobId, dead ? 'dead_letter' : 'retry_scheduled', workerId,
-      dead ? 'dead' : 'failed', { attempts: job.attempts, error: updated.last_error });
+    repos.log('job', jobId, 'retry_scheduled', workerId, 'queued',
+      { attempts: job.attempts, error: lastError });
     return updated;
   }
 

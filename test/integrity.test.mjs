@@ -76,12 +76,21 @@ test('migrations encode the hard constraints', () => {
   const dir = new URL('../migrations/', import.meta.url);
   const sql = readdirSync(dir).sort()
     .map((f) => readFileSync(new URL(f, dir), 'utf8')).join('\n');
-  assert.match(sql, /source_id\s+uuid NOT NULL REFERENCES research_sources/);
+  // Cross-tenant references are blocked by composite (id, tenant_id) FKs.
+  assert.match(sql, /FOREIGN KEY \(source_id, tenant_id\) REFERENCES research_sources\(id, tenant_id\)/);
+  assert.match(sql, /FOREIGN KEY \(topic_id, tenant_id\) REFERENCES research_topics\(id, tenant_id\)/);
+  assert.match(sql, /FOREIGN KEY \(statistic_id, tenant_id\) REFERENCES research_statistics\(id, tenant_id\)/);
+  assert.match(sql, /FOREIGN KEY \(article_id, tenant_id\) REFERENCES research_articles\(id, tenant_id\)/);
+  assert.match(sql, /FOREIGN KEY \(opportunity_id, tenant_id\) REFERENCES opportunities\(id, tenant_id\)/);
+  assert.match(sql, /FOREIGN KEY \(backlink_id, tenant_id\) REFERENCES backlinks\(id, tenant_id\)/);
   assert.match(sql, /APPROVED_FOR_PUBLICATION/);
   assert.match(sql, /ENABLE ROW LEVEL SECURITY/);
+  assert.match(sql, /FORCE ROW LEVEL SECURITY/);
+  assert.match(sql, /NULLIF\(current_setting\(''app\.tenant_id'', true\), ''''\)::uuid/);
   assert.match(sql, /REVOKE UPDATE, DELETE ON research_verification_logs/);
   assert.match(sql, /UNIQUE \(tenant_id, idempotency_key\)/);
   assert.match(sql, /UNIQUE \(tenant_id, content_fingerprint\)/);
   assert.match(sql, /UNIQUE \(tenant_id, canonical_url\)/);
   assert.match(sql, /tenant_id uuid NOT NULL REFERENCES tenants/);
+  assert.match(sql, /CHECK \(status IN \('queued','running','done','dead'\)\)/);
 });

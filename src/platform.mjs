@@ -21,9 +21,9 @@ import { createMonitoringService } from './modules/monitoring.mjs';
 import { createBrightAiClient } from './modules/brightai-client.mjs';
 
 export function createPlatform({
-  config = loadConfig(), fetchImpl, resolveHost, provider, sender, store = new Store(),
+  config = loadConfig(), fetchImpl, requestImpl, resolveHost, provider, sender, store = new Store(),
 } = {}) {
-  const fetcher = createFetcher({ config, fetchImpl, resolveHost });
+  const fetcher = createFetcher({ config, fetchImpl, requestImpl, resolveHost });
   const brightAi = createBrightAiClient({ config, fetchImpl });
 
   function createTenant({ name, slug }) {

@@ -39,6 +39,7 @@ export function testEngine(overrides = {}) {
     fetchImpl: overrides.fetchImpl || fakeFetch({
       'https://example.gov.sa/report': { body: `<html><body><p>${SOURCE_TEXT}</p></body></html>` },
     }),
+    requestImpl: overrides.requestImpl,
     resolveHost: overrides.resolveHost || (async () => ['93.184.216.34']),
     provider: overrides.provider,
     sender: overrides.sender,
