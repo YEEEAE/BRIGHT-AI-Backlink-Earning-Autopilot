@@ -1,4 +1,4 @@
-# تقرير البناء — BRIGHT-AI-Backlink-Earning-Autopilot
+# تقرير البناء — BRIGHT-AI-B acklink-Earning-Autopilot
 
 تاريخ البناء: 2026-12-29. بناء محلي فقط في
 `~/workspace/BRIGHT-AI-Backlink-Earning-Autopilot/`.
