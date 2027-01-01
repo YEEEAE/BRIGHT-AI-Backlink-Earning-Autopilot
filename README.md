@@ -22,15 +22,15 @@ dependency on BRIGHT AI internal paths or code: integration with BRIGHT AI
 | **Transactional outbox** | Idempotent events enqueued in the same transaction as the originating write, lease claiming/renewal, exponential backoff retry, dead-letter, append-only history. External providers remain disabled in PHASE 05 even if credentials or a flag are present. |
 | **Evidence contract** | `evidence_records` persists `evidence/1.0.0` fields with integrity digest re-verified on read; `MISSING` is explicit and never becomes zero. |
 | **Discovery & data intelligence (P06)** | Trusted sources start pending/disabled; provider-separated GSC/GA4/Bing CSV imports retain preview/errors/provenance; discovery providers default disabled; candidates require evidence and human review; AEO observations distinguish mentions, citations and unavailable results. No external APIs are connected. |
-| **Content intelligence & editorial governance (P08 implemented, CI blocked)** | Tenant-scoped content briefs with reviewer approval; durable per-version claim maps tied to approved statistics/evidence (MISSING/MODEL_INFERENCE never approved; provider metrics require provenance; estimates stay labeled); brief-driven non-publishing generation with explicit evidence gaps; deterministic editorial validation (`editorial-validator/1.0.0`) with append-only runs; append-only version/hash-bound reviewer approval; content changes invalidate prior approval; service-layer publish gate checks reviewer role, claim map, validation snapshot and active approval. Migration `0010`. See `docs/PHASE-08-*.md`. P08 is not `ACCEPTED`; official CI is blocked by GitHub billing. |
+| **Content intelligence & editorial governance (P08 implemented; acceptance blocked)** | Tenant-scoped content briefs with reviewer approval; durable per-version claim maps tied to approved statistics/evidence (MISSING/MODEL_INFERENCE never approved; provider metrics require provenance; estimates stay labeled); brief-driven non-publishing generation with explicit evidence gaps; deterministic editorial validation (`editorial-validator/1.0.0`) with append-only runs; append-only version/hash-bound reviewer approval; content changes invalidate prior approval; service-layer publish gate checks reviewer role, claim map, validation snapshot and active approval. Migration `0010`. Current HEAD P08 unit tests pass; PostgreSQL is blocked locally and the current CI run failed before steps. See `docs/PHASE-08-*.md`. |
 
 ## Requirements
 
 - Node.js ≥ 22. Runtime dependency: `pg` only (no ORM).
 - PostgreSQL when `AUTOPILOT_DATABASE_URL` is set (application role: non-owner,
   `NOBYPASSRLS`). Without it, the in-memory test adapter is used (not durable).
-- Migrations live in `migrations/0001`–`0010`; role setup is
-  `scripts/db/roles.sql`. P06 schema migrations are `0006`–`0008`; P07 scoring history is `0009`; P08 content briefs/claims/validation/approvals is `0010`.
+- Migrations live in `migrations/0001`–`0011`; role setup is
+  `scripts/db/roles.sql`. P06 schema migrations are `0006`–`0008`; P07 scoring history is `0009`; P08 content briefs/claims/validation/approvals is `0010`; P09 outreach governance is `0011`.
 
 ## Run locally
 

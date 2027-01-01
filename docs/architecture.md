@@ -44,7 +44,7 @@ injected sender adapter.
 
 ## Schema, migrations, RBAC, outbox, evidence
 
-- Migrations (`migrations/0001`–`0009`) are immutable once applied. The engine
+- Migrations (`migrations/0001`–`0011`) are immutable once applied. The engine
   (`src/core/db/migration-engine.mjs`) tracks `version`, `name`, `checksum`,
   `applied_at`, `applied_by` in `schema_migrations`, refuses a changed
   checksum, refuses missing registry files, refuses ordering gaps, applies

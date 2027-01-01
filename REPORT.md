@@ -2,7 +2,7 @@
 
 ## Executive result
 
-**IMPLEMENTED — CI BLOCKED.** PHASE 08 (Content Intelligence & Editorial Governance) is implemented as real code, migration `0010`, API/RBAC, unit tests and PostgreSQL tests in an uncommitted working-tree overlay. Branch `main`; base commit `3a4b75c42631e9fcdca4b151befb35b7ba0c9363`; **no new commit SHA exists**. Official CI acceptance is blocked by an external GitHub billing lock, so P08 is **not** `ACCEPTED` and P07 remains `PARTIAL`.
+**IMPLEMENTED — POSTGRESQL BLOCKED / CI FAILED BEFORE STEPS.** P08 is present in committed source at branch `main`, exact tested HEAD `0880a11c8be5a9b835190786664aa1e8aae0f133`. P08 tests and unit suite pass on that HEAD; local PostgreSQL is unavailable. CI run `53120685732` failed before reporting steps; its job logs were not available and the cause is unknown. P08 is not `ACCEPTED`; P07 remains `PARTIAL`.
 
 ## P08 implementation
 
@@ -18,20 +18,20 @@
 
 ## Evidence
 
-- Environment: Node `v24.20.0`, npm `11.19.0`, PostgreSQL 16.9 (Homebrew), fresh disposable DB `brightai_p08_test` owned by `autopilot_migrator`; roles via `scripts/db/roles.sql`.
-- Migration `0010` applied on the disposable database with migrations `0001`–`0010` (0 pending, 0 mismatched) as `autopilot_migrator` via `src/core/db/migrate-cli.mjs`.
-- `node --check` over all `src`/`test` `.mjs` and `git diff --check`: PASS.
-- `npm run test:unit`: **122 passed, 0 failed, 0 skipped** (113 pre-existing + 9 P08).
-- `AUTOPILOT_TEST_DATABASE_URL=postgresql://autopilot_app@localhost:5432/brightai_p08_test NODE_ENV=test npm test` (with `DATABASE_URL`/`DATABASE_URL_UNPOOLED` unset): **152 passed, 0 failed, 0 skipped** (122 unit + 30 PostgreSQL, including PG-27..PG-30 for P08).
-- `npm test` without test DB URL: **122 passed, 0 failed, 30 skipped**.
-- Secret-pattern scan over changed files: no matches.
+- Environment: Node `v24.20.0`, npm `11.19.0`; no PostgreSQL response at localhost:5432. Current database/migration state was not verified.
+- `node --test test/p08-content-intelligence.test.mjs`: **9 passed, 0 failed, 0 skipped**.
+- `npm run test:unit`: **145 passed, 0 failed, 0 skipped**; configured unit suite includes already-existing P09 tests.
+- Syntax check over all `src`/`test` `.mjs`: PASS.
+- `npm test` with all database URL variables unset: **180 total, 145 passed, 0 failed, 35 PostgreSQL tests skipped**.
+- Earlier PostgreSQL 16.9 results in this report were from a different working-tree overlay and do not establish verification for current HEAD.
 - No production database, external API, AI credits, outreach, publication or deployment was used; no commit/push occurred.
 
 ## Blockers
 
-- GitHub Actions run `53110457802` (`CI` / job `test`) on base SHA `3a4b75c42631e9fcdca4b151befb35b7ba0c9363`: conclusion `failure`, `steps: []`, URL `https://github.com/YEEEAE/BRIGHT-AI-Backlink-Earning-Autopilot/actions/runs/53110457802`. Runner annotation: `The job was not started because your account is locked due to a billing issue.` External blocker; P08 overlay is uncommitted and has no CI run.
+- GitHub Actions [run `53120685732`](https://github.com/YEEEAE/BRIGHT-AI-Backlink-Earning-Autopilot/actions/runs/53120685732) (`CI`, job `test`) is attached to exact HEAD `0880a11c8be5a9b835190786664aa1e8aae0f133`: conclusion `failure`, no steps reported, logs returned 404. Root cause is unknown. Earlier run `53110457802` is historical and belongs to an earlier SHA.
 - P07 remains `PARTIAL` (not closed by P08). When the PostgreSQL suite was actually executed, PG-12 needed a synthetic V2 scoring run before reviewer approval to match the P07 approval gate; that fixture was aligned.
-- P08 is **not accepted**. To reach `ACCEPTED`: owner authorization to commit/push the overlay, resolution of the GitHub billing lock, and a green CI run on the exact commit.
+- P08 is **not accepted**. To reach `ACCEPTED`, the PostgreSQL integration suite and official CI must pass for the exact current source SHA.
+- Current HEAD includes previously committed P09 code/migration `0011`; no P09 work was performed for this report.
 
 Detailed documents: `docs/PHASE-08-ARCHITECTURE.md`, `docs/PHASE-08-CONTENT-BRIEFS.md`, `docs/PHASE-08-CLAIM-MAP.md`, `docs/PHASE-08-EDITORIAL-GOVERNANCE.md`, `docs/PHASE-08-TEST-RESULTS.md`, `docs/PHASE-08-CLOSURE.md`.
 

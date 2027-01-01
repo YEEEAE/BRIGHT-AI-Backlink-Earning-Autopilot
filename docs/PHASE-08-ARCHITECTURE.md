@@ -2,7 +2,7 @@
 
 ## Verdict
 
-**IMPLEMENTED — CI BLOCKED.** P08 code, migration `0010`, API routes, unit tests and PostgreSQL tests are implemented in an uncommitted working-tree overlay on branch `main`, base commit `3a4b75c42631e9fcdca4b151befb35b7ba0c9363`. No new commit SHA exists. Official CI acceptance is blocked by an external GitHub billing lock; P08 is **not** `ACCEPTED` and P07 remains `PARTIAL`.
+**IMPLEMENTED — POSTGRESQL BLOCKED / CI FAILED BEFORE STEPS.** P08 code and migration `0010` are present in committed source. Current verification targeted HEAD `0880a11c8be5a9b835190786664aa1e8aae0f133` on `main`: P08 unit tests pass, PostgreSQL is unavailable locally, and CI run `53120685732` failed before reporting steps (root cause unknown). P08 is not `ACCEPTED`; P07 remains `PARTIAL`. Current HEAD also contains earlier committed P09 work, which was not modified in this P08 task.
 
 ## Scope delivered
 

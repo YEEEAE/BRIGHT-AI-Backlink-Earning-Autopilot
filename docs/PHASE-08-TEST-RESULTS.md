@@ -1,39 +1,34 @@
 # PHASE 08 — Test Results
 
-## Environment and provenance
+## Current source and provenance
 
-- Repository: `YEEEAE/BRIGHT-AI-Backlink-Earning-Autopilot`
-- Branch: `main`
-- Base commit (HEAD): `3a4b75c42631e9fcdca4b151befb35b7ba0c9363`
-- P08 changes: uncommitted working-tree overlay based on the base commit; **no new commit SHA exists** and no commit/push was performed.
-- Runtime: Node `v24.20.0`, npm `11.19.0` (`engines.node >= 22`), dependency `pg 8.23.1`.
-- PostgreSQL: local PostgreSQL 16.9 (Homebrew), fresh disposable database `brightai_p08_test` owned by `autopilot_migrator`; roles provisioned with `scripts/db/roles.sql` (`autopilot_migrator` DDL owner, `autopilot_app` runtime non-owner NOBYPASSRLS, `autopilot_test` read-only).
-- Migrations applied on the disposable database as `autopilot_migrator` via `src/core/db/migrate-cli.mjs`: `0001`, `0002`, `0003`, `0004`, `0005`, `0006`, `0007`, `0008`, `0009`, `0010` (10 migrations applied, 0 pending, 0 mismatched).
-- No production database, external API, AI credits, outreach, publication or deployment was used. `.env` was never read or printed; `DATABASE_URL` and `DATABASE_URL_UNPOOLED` were unset for test commands.
+- Repository: `YEEEAE/BRIGHT-AI-Backlink-Earning-Autopilot`; branch `main`.
+- Exact tested HEAD: `0880a11c8be5a9b835190786664aa1e8aae0f133` (`update site`); working tree was clean before this documentation update.
+- P08 implementation and migration `0010` are committed in ancestor `ea54e95974c7d8f33da1d19267ba30ae633ca878`. Current HEAD also contains committed P09 work; P09 was not changed as part of this P08 verification.
+- Runtime: Node `v24.20.0`; npm `11.19.0`; project Node contract `>=22`; PostgreSQL driver `pg 8.23.1`.
+- PostgreSQL `16.9` is reported in the prior P08 test record, but no local PostgreSQL server is reachable in this verification (`pg_isready -h localhost -p 5432`: no response). No migration was applied in this run; current database migration state is **NOT VERIFIED**.
+- Migration state on the current checkout: **none applied during this verification**; repository migrations are present through `0011` (P09). This does not establish the state of any persistent database.
 
-## Commands and results
+## Commands and results on the current HEAD
 
 | Command | Result |
 |---|---|
-| `find src test -name '*.mjs' -print0 \| xargs -0 -n1 node --check` | **PASS** (syntax check) |
-| `git diff --check` | **PASS** |
-| `npm run test:unit` | **PASS — 122 tests, 122 pass, 0 fail, 0 skipped** (113 pre-existing + 9 P08 units) |
-| `env -u DATABASE_URL -u DATABASE_URL_UNPOOLED NODE_ENV=test AUTOPILOT_TEST_DATABASE_URL=postgresql://autopilot_app@localhost:5432/brightai_p08_test npm test` | **PASS — 152 tests, 152 pass, 0 fail, 0 skipped** (122 unit + 30 PostgreSQL: PG-01..PG-30) |
-| `env -u DATABASE_URL -u DATABASE_URL_UNPOOLED -u AUTOPILOT_TEST_DATABASE_URL npm test` | **PASS — 152 tests, 122 pass, 0 fail, 30 skipped** (PostgreSQL tests skip without a test DB URL) |
-| Secret-pattern scan over new/modified P08 files (`apk_`, `sk-`, credentialed DB URLs, inline passwords) | **PASS — no matches** |
+| `node --test test/p08-content-intelligence.test.mjs` | **PASS — 9 passed, 0 failed, 0 skipped** |
+| `npm run test:unit` | **PASS — 145 passed, 0 failed, 0 skipped**. The configured unit suite also includes existing P09 tests; no P09 source was changed. |
+| `find src test -name '*.mjs' -print0 \| xargs -0 -n1 node --check` | **PASS** — all source and test `.mjs` syntax checks completed. |
+| `env -u DATABASE_URL -u DATABASE_URL_UNPOOLED -u AUTOPILOT_TEST_DATABASE_URL NODE_ENV=test npm test` | **PARTIAL — 180 total, 145 passed, 0 failed, 35 skipped**. All PostgreSQL integration cases were skipped because no test database URL was supplied. |
+| `pg_isready -h localhost -p 5432` | **BLOCKED** — no PostgreSQL response. |
 
-## PostgreSQL evidence (30/30 pass as `autopilot_app`)
+The PostgreSQL success counts in the prior version of this document are historical results for an earlier P08 working-tree state. They are not evidence for the exact current HEAD and are not carried forward as current acceptance evidence.
 
-- PG-01..PG-26 legacy suite passed on PostgreSQL 16.9 after migration `0010` was applied.
-- PG-12 was updated to score the opportunity with a synthetic V2 scoring run before reviewer approval, aligning the test fixture with the P07 approval gate discovered when the PG suite was actually executed (P07 had previously reported these tests as skipped/not run).
-- PG-27: P08 tables have RLS + FORCE RLS; append-only privileges false for validation runs, approvals and invalidations; claims update allowed; no rows without tenant context.
-- PG-28: governed flow persists across a fresh adapter (briefs, claims, validation runs, approvals), cross-tenant reads return nothing, composite FKs reject cross-tenant claims/approvals, append-only SQL UPDATE/DELETE return `42501`.
-- PG-29: concurrent approval submissions return one row, pending approval is not duplicate; regeneration invalidates prior approval; new version blocked without fresh approval; transaction rollback removes brief + validation writes; legacy article blocked from publication.
-- PG-30: DB CHECK constraints reject `MISSING` claim set to `APPROVED`, `APPROVED` approval without validation run, `PROVIDER_METRIC` without provenance, and quantitative claim without statistic.
+## CI and acceptance
 
-## CI status
+- GitHub Actions run [53120685732](https://github.com/YEEEAE/BRIGHT-AI-Backlink-Earning-Autopilot/actions/runs/53120685732) (`CI`, run 19) is attached to exact HEAD `0880a11c8be5a9b835190786664aa1e8aae0f133`; conclusion `failure`. Its `test` job reports `steps: []`; log retrieval returned 404. Root cause is **UNKNOWN**. The older run `53110457802` and its billing annotation apply to an earlier base SHA and are historical only.
+- P08 is **IMPLEMENTED — POSTGRESQL BLOCKED / CI FAILED BEFORE STEPS**, not `ACCEPTED` or `CLOSED`.
+- Acceptance still requires PostgreSQL integration tests and a green official CI run tied to this exact source SHA.
+- P07 remains `PARTIAL`; this P08 verification does not close it.
 
-- GitHub Actions run `53110457802` (workflow `CI`, job `test`) on base SHA `3a4b75c42631e9fcdca4b151befb35b7ba0c9363`: status `completed`, conclusion `failure`, job `steps: []`, URL `https://github.com/YEEEAE/BRIGHT-AI-Backlink-Earning-Autopilot/actions/runs/53110457802`.
-- Recorded runner annotation: `The job was not started because your account is locked due to a billing issue.`
-- This is an external GitHub account/billing blocker, not a P08 code result. Because P08 changes are uncommitted and push is not authorized, no CI run exists for the P08 overlay. P08 is therefore **IMPLEMENTED — CI BLOCKED**, not `ACCEPTED`.
-- P07 remains `PARTIAL`; P08 does not close P07.
+## Scope and side effects
+
+- No source files, migrations, database, external API, publication, deployment, outreach or Git history were changed by this verification.
+- P09 work already present in current HEAD was not started or modified in this task.
