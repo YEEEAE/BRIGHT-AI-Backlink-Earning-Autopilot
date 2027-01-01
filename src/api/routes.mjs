@@ -54,7 +54,7 @@ export function createRouter(platform) {
   }
 
   async function handle({
-    method, path, query = {}, headers = {}, body = {}, remoteAddress = null,
+    method, path, query = {}, headers = {}, body = {}, rawBody = null, remoteAddress = null,
   }) {
     // Public limit uses the socket peer address unless it is an explicitly
     // trusted proxy; client-supplied X-Forwarded-For is never trusted directly.
@@ -111,6 +111,24 @@ export function createRouter(platform) {
     if (rest[0] === 'bright-ai' && method === 'GET' && rest[1] === 'health' && rest.length === 2) {
       requirePlatformAdmin(headers);
       return { status: 200, json: await platform.brightAi.health() };
+    }
+
+    // ---- P09 public signed unsubscribe link and provider webhooks ----
+    if (rest[0] === 'outreach' && rest[1] === 'unsubscribe' && rest.length === 2
+      && ['GET', 'POST'].includes(method)) {
+      const token = method === 'GET' ? query.token : body.token;
+      return { status: 200, json: await platform.handleOutreachUnsubscribe(token) };
+    }
+    if (rest[0] === 'outreach' && rest[1] === 'webhooks' && rest[2] && rest.length === 3
+      && method === 'POST') {
+      const signature = headers['x-outreach-signature'] || headers['x-webhook-signature']
+        || headers['x-signature'] || null;
+      return {
+        status: 200,
+        json: await platform.handleOutreachWebhook({
+          provider: rest[2], payload: body, signature, rawBody,
+        }),
+      };
     }
 
     // ---- Actor-authenticated tenant routes ----
@@ -515,52 +533,270 @@ export function createRouter(platform) {
       throw err.notFound('route');
     }
 
-    // ---- Outreach ----
+    // ---- Outreach (P09 governed contacts, campaigns, templates, messages) ----
     if (resource === 'outreach') {
-      if (method === 'POST' && id === 'campaigns') {
-        requirePermission(identity, 'outreach:write');
-        return { status: 201, json: await ctx.outreach.createCampaign(body, { actor }) };
-      }
-      if (method === 'POST' && id === 'templates') {
-        requirePermission(identity, 'outreach:write');
-        return { status: 201, json: await ctx.outreach.createTemplate(body, { actor }) };
-      }
-      if (method === 'POST' && id === 'messages') {
-        requirePermission(identity, 'outreach:draft');
-        return {
-          status: 201,
-          json: await ctx.outreach.draftMessage({
-            campaignId: body.campaign_id, opportunityId: body.opportunity_id,
-            templateId: body.template_id, variables: body.variables || {}, to: body.to,
-          }, { actor }),
-        };
-      }
-      if (method === 'GET' && id === 'messages') {
+      const kind = rest[1];
+      const itemId = rest[2];
+      const verb = rest[3];
+
+      if (kind === 'readiness' && method === 'GET' && rest.length === 2) {
         requirePermission(identity, 'outreach:read');
-        return { status: 200, json: await ctx.outreach.listMessages({ status: query.status || null }) };
+        return { status: 200, json: await ctx.outreach.readiness() };
       }
-      if (method === 'POST' && rest[1] === 'messages' && rest[2] && rest[3]) {
-        const messageId = rest[2]; const verb = rest[3];
-        if (verb === 'submit') {
-          requirePermission(identity, 'outreach:submit');
-          return { status: 200, json: await ctx.outreach.submitForApproval(messageId, { actor }) };
+
+      // Contacts: encrypted at rest; responses carry masked addresses only.
+      if (kind === 'contacts') {
+        if (method === 'POST' && rest.length === 2) {
+          requirePermission(identity, 'outreach:contact:create');
+          return { status: 201, json: await ctx.outreach.createContact(body, { actor }) };
         }
-        if (verb === 'approve') {
-          requirePermission(identity, 'outreach:approve');
-          return { status: 200, json: await ctx.outreach.approveMessage(messageId, { actor }) };
+        if (method === 'GET' && rest.length === 2) {
+          requirePermission(identity, 'outreach:contact:read');
+          return {
+            status: 200,
+            json: await ctx.outreach.listContacts({
+              status: query.status || null, domain: query.domain || null,
+            }),
+          };
         }
-        if (verb === 'reject') {
-          requirePermission(identity, 'outreach:reject');
-          return { status: 200, json: await ctx.outreach.rejectMessage(messageId, { actor }) };
+        if (method === 'GET' && rest.length === 3) {
+          requirePermission(identity, 'outreach:contact:read');
+          return { status: 200, json: await ctx.outreach.getContact(itemId) };
         }
-        if (verb === 'send') {
-          requirePermission(identity, 'outreach:send');
-          return { status: 200, json: await ctx.outreach.sendMessage(messageId, { actor }) };
+        if (['POST', 'PATCH'].includes(method) && rest.length === 4 && verb === 'update') {
+          requirePermission(identity, 'outreach:contact:update');
+          return { status: 200, json: await ctx.outreach.updateContact(itemId, body, { actor }) };
         }
-        if (verb === 'replied') {
-          requirePermission(identity, 'outreach:update');
-          return { status: 200, json: await ctx.outreach.markReplied(messageId, { actor }) };
+        throw err.notFound('route');
+      }
+
+      if (kind === 'suppressions') {
+        if (method === 'POST' && rest.length === 2) {
+          requirePermission(identity, 'outreach:suppression:create');
+          return { status: 201, json: await ctx.outreach.createSuppression(body, { actor }) };
         }
+        if (method === 'GET' && rest.length === 2) {
+          requirePermission(identity, 'outreach:suppression:read');
+          return {
+            status: 200,
+            json: await ctx.outreach.listSuppressions({
+              scope: query.scope || null, reason: query.reason || null,
+            }),
+          };
+        }
+        if (method === 'POST' && rest.length === 3 && itemId === 'check') {
+          requirePermission(identity, 'outreach:suppression:read');
+          return { status: 200, json: await ctx.outreach.checkSuppression(body) };
+        }
+        throw err.notFound('route');
+      }
+
+      if (kind === 'campaigns') {
+        if (method === 'POST' && rest.length === 2) {
+          requirePermission(identity, 'outreach:campaign:create');
+          return { status: 201, json: await ctx.outreach.createCampaign(body, { actor }) };
+        }
+        if (method === 'GET' && rest.length === 2) {
+          requirePermission(identity, 'outreach:campaign:read');
+          return { status: 200, json: await ctx.outreach.listCampaigns() };
+        }
+        if (method === 'GET' && rest.length === 3) {
+          requirePermission(identity, 'outreach:campaign:read');
+          const campaign = await ctx.outreach.getCampaign(itemId);
+          if (!campaign) throw err.notFound('campaign');
+          return { status: 200, json: campaign };
+        }
+        if (method === 'POST' && rest.length === 4 && ['update', 'status'].includes(verb)) {
+          requirePermission(identity, 'outreach:campaign:update');
+          const patch = verb === 'status' ? { status: body.status } : body;
+          return { status: 200, json: await ctx.outreach.updateCampaign(itemId, patch, { actor }) };
+        }
+        throw err.notFound('route');
+      }
+
+      if (kind === 'templates') {
+        if (method === 'POST' && rest.length === 2) {
+          requirePermission(identity, 'outreach:template:create');
+          return { status: 201, json: await ctx.outreach.createTemplate(body, { actor }) };
+        }
+        if (method === 'GET' && rest.length === 2) {
+          requirePermission(identity, 'outreach:template:read');
+          return { status: 200, json: await ctx.outreach.listTemplates() };
+        }
+        if (method === 'GET' && rest.length === 3) {
+          requirePermission(identity, 'outreach:template:read');
+          return { status: 200, json: await ctx.outreach.getTemplate(itemId) };
+        }
+        if (method === 'GET' && rest.length === 4 && verb === 'versions') {
+          requirePermission(identity, 'outreach:template:read');
+          return { status: 200, json: await ctx.outreach.listTemplateVersions(itemId) };
+        }
+        if (method === 'POST' && rest.length === 4 && verb === 'versions') {
+          requirePermission(identity, 'outreach:template:update');
+          return {
+            status: 201,
+            json: await ctx.outreach.createTemplateVersion(itemId, body, { actor, role: identity.role }),
+          };
+        }
+        if (method === 'POST' && rest.length === 4 && verb === 'status') {
+          const permission = body.status === 'approved' ? 'outreach:template:approve' : 'outreach:template:update';
+          requirePermission(identity, permission);
+          return {
+            status: 200,
+            json: await ctx.outreach.setTemplateStatus(itemId, body.status, {
+              actor, role: identity.role, notes: body.notes || null,
+            }),
+          };
+        }
+        throw err.notFound('route');
+      }
+
+      if (kind === 'analytics' && method === 'GET' && rest.length === 2) {
+        requirePermission(identity, 'outreach:analytics:read');
+        return { status: 200, json: await ctx.outreach.analytics() };
+      }
+
+      if (kind === 'relationships' && method === 'GET') {
+        requirePermission(identity, 'outreach:relationship:read');
+        const filters = {
+          contactId: query.contact_id || null,
+          opportunityId: query.opportunity_id || null,
+          campaignId: query.campaign_id || null,
+          messageId: query.message_id || null,
+          eventType: query.event_type || null,
+          limit: query.limit ? Number(query.limit) : 100,
+        };
+        if (rest.length === 3 && itemId === 'summary') {
+          return { status: 200, json: await ctx.outreach.relationshipSummary(filters) };
+        }
+        if (rest.length === 2) {
+          return { status: 200, json: await ctx.outreach.timeline(filters) };
+        }
+        throw err.notFound('route');
+      }
+
+      if (kind === 'messages') {
+        if (method === 'POST' && rest.length === 2) {
+          requirePermission(identity, 'outreach:draft');
+          return {
+            status: 201,
+            json: await ctx.outreach.draftMessage({
+              campaignId: body.campaign_id, opportunityId: body.opportunity_id,
+              templateId: body.template_id, templateVersionId: body.template_version_id,
+              contactId: body.contact_id, variables: body.variables || {}, to: body.to,
+              subject: body.subject, body: body.body, provenance: body.provenance,
+              source_type: body.source_type, source_url: body.source_url,
+              article_id: body.article_id, metadata: body.metadata,
+            }, { actor }),
+          };
+        }
+        if (method === 'GET' && rest.length === 2) {
+          requirePermission(identity, 'outreach:read');
+          return {
+            status: 200,
+            json: await ctx.outreach.listMessages({
+              status: query.status || null,
+              campaignId: query.campaign_id || null,
+              contactId: query.contact_id || null,
+              opportunityId: query.opportunity_id || null,
+            }),
+          };
+        }
+        if (method === 'GET' && rest.length === 3) {
+          requirePermission(identity, 'outreach:read');
+          const message = await ctx.outreach.byId(itemId);
+          if (!message) throw err.notFound('outreach message');
+          return { status: 200, json: message };
+        }
+        if (method === 'GET' && rest.length === 4) {
+          if (verb === 'revisions' || verb === 'approvals' || verb === 'invalidations'
+            || verb === 'events') {
+            requirePermission(identity, verb === 'approvals' || verb === 'invalidations'
+              ? 'outreach:approval:read' : 'outreach:delivery:read');
+            const message = await ctx.outreach.byId(itemId);
+            if (!message) throw err.notFound('outreach message');
+            if (verb === 'revisions') return { status: 200, json: await ctx.outreach.revisions(itemId) };
+            if (verb === 'approvals') return { status: 200, json: await ctx.outreach.approvals(itemId) };
+            if (verb === 'invalidations') {
+              return { status: 200, json: await ctx.outreach.approvalInvalidations(itemId) };
+            }
+            return { status: 200, json: await ctx.outreach.deliveryEvents(itemId) };
+          }
+          if (verb === 'timeline') {
+            requirePermission(identity, 'outreach:relationship:read');
+            return { status: 200, json: await ctx.outreach.timeline({ messageId: itemId }) };
+          }
+          throw err.notFound('route');
+        }
+        if (method === 'GET' && rest.length === 5 && verb === 'approval' && rest[4] === 'current') {
+          requirePermission(identity, 'outreach:approval:read');
+          const message = await ctx.outreach.byId(itemId);
+          if (!message) throw err.notFound('outreach message');
+          const validity = await ctx.outreach.approvalValidity(message, { actor });
+          return { status: 200, json: validity };
+        }
+        if (method === 'POST' && rest.length === 4) {
+          if (verb === 'edit') {
+            requirePermission(identity, 'outreach:update');
+            return { status: 200, json: await ctx.outreach.editMessage(itemId, body, { actor }) };
+          }
+          if (verb === 'recipient') {
+            requirePermission(identity, 'outreach:update');
+            return {
+              status: 200,
+              json: await ctx.outreach.changeRecipient(itemId, body, { actor }),
+            };
+          }
+          if (verb === 'submit') {
+            requirePermission(identity, 'outreach:submit');
+            return { status: 200, json: await ctx.outreach.submitForApproval(itemId, { actor }) };
+          }
+          if (verb === 'approve') {
+            requirePermission(identity, 'outreach:approve');
+            return {
+              status: 200,
+              json: await ctx.outreach.approveMessage(itemId, {
+                actor, role: identity.role, notes: body.notes ?? null,
+              }),
+            };
+          }
+          if (verb === 'reject') {
+            requirePermission(identity, 'outreach:reject');
+            return {
+              status: 200,
+              json: await ctx.outreach.rejectMessage(itemId, {
+                actor, role: identity.role, reason: body.reason ?? null, notes: body.notes ?? null,
+              }),
+            };
+          }
+          if (verb === 'invalidate') {
+            requirePermission(identity, 'outreach:invalidate');
+            return {
+              status: 200,
+              json: await ctx.outreach.invalidateApproval(itemId, {
+                actor, reason: body.reason || 'approval revoked',
+                reasonCode: body.reason_code || 'manual_invalidation',
+              }),
+            };
+          }
+          if (verb === 'send' || verb === 'queue') {
+            requirePermission(identity, 'outreach:send');
+            return { status: 202, json: await ctx.outreach.sendMessage(itemId, { actor }) };
+          }
+          if (verb === 'cancel') {
+            requirePermission(identity, 'outreach:update');
+            return {
+              status: 200,
+              json: await ctx.outreach.cancelMessage(itemId, { actor, reason: body.reason || null }),
+            };
+          }
+          if (verb === 'replied') {
+            requirePermission(identity, 'outreach:update');
+            return { status: 200, json: await ctx.outreach.markReplied(itemId, { actor }) };
+          }
+          throw err.notFound('route');
+        }
+        throw err.notFound('route');
       }
       throw err.notFound('route');
     }

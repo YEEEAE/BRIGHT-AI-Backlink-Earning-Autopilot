@@ -116,10 +116,18 @@ function buildClaimProposals({ statistics, brief, sourcesById, evidenceByClaim }
 
 export function createContentGenerationService({
   store, repos, config, now = () => new Date(), log, claimService,
+  transaction = null, txService = null,
 }) {
   const audit = log || (async () => {});
 
-  async function generateFromBrief(briefId, { actor, role = null } = {}) {
+  async function generateFromBrief(briefId, options = {}) {
+    // Whole generation is one tenant transaction: revision, approval
+    // invalidation, article update, statistic links, SEO, claims and audits
+    // commit or roll back together.
+    if (!store.inTransaction && transaction && txService) {
+      return transaction((txCtx) => txService(txCtx).generateFromBrief(briefId, options));
+    }
+    const { actor, role = null } = options;
     await assertActorPermission(store, { actor, role, permission: 'article:generate_from_brief' });
     const brief = await store.get('research_content_briefs', briefId);
     if (!brief) throw err.notFound('content brief');
@@ -184,7 +192,13 @@ export function createContentGenerationService({
           reason: 'regenerated from approved content brief',
         });
       }
-      article = await repos.articles.update(existing.id, {
+      // Optimistic concurrency on the article version: a concurrent
+      // regeneration or publication that already advanced the row makes this
+      // conditional update miss and the whole transaction roll back.
+      const bumped = await repos.store.updateWhere('research_articles', [
+        ['id', 'eq', existing.id],
+        ['article_version', 'eq', existing.article_version],
+      ], {
         brief_id: brief.id,
         title,
         description,
@@ -195,6 +209,10 @@ export function createContentGenerationService({
         publication_status: existing.publication_status === 'published' ? 'in_review' : existing.publication_status,
         last_reviewed_at: now().toISOString(),
       });
+      if (bumped.length !== 1) {
+        throw err.conflict('article changed concurrently during regeneration; retry');
+      }
+      article = bumped[0];
       await repos.articles.unlinkAll(article.id);
     } else {
       article = await repos.articles.create({

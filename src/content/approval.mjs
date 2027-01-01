@@ -61,7 +61,9 @@ export async function invalidateActiveApprovals(store, articleId, {
   return invalidated;
 }
 
-export function createApprovalService({ store, repos, now = () => new Date(), log }) {
+export function createApprovalService({
+  store, repos, now = () => new Date(), log, transaction = null, txService = null,
+}) {
   const audit = log || (async () => {});
 
   async function currentSnapshot(articleId) {
@@ -97,7 +99,11 @@ export function createApprovalService({ store, repos, now = () => new Date(), lo
     return latest;
   }
 
-  async function decide(articleId, { decision, actor, role = null, notes = null } = {}) {
+  async function decide(articleId, options = {}) {
+    if (!store.inTransaction && transaction && txService) {
+      return transaction((txCtx) => txService(txCtx).decide(articleId, options));
+    }
+    const { decision, actor, role = null, notes = null } = options;
     if (!APPROVAL_DECISIONS.includes(decision)) {
       throw err.validation('decision must be APPROVED or REJECTED');
     }
@@ -170,6 +176,14 @@ export function createApprovalService({ store, repos, now = () => new Date(), lo
     }, ['tenant_id', 'article_id', 'article_version', 'snapshot_sha256', 'decision']);
     const row = result.row;
     if (!result.inserted) return { ...row, deduplicated: true };
+    // Concurrency guard: if the article/claims changed between snapshot read
+    // and approval insert, abort the transaction so a stale approval is never
+    // persisted as active.
+    const after = await currentSnapshot(articleId);
+    if (after.hashes.snapshot_sha256 !== hashes.snapshot_sha256
+      || after.article.article_version !== article.article_version) {
+      throw err.conflict('article content changed during approval; review the new snapshot and retry');
+    }
     await audit('article', articleId, 'editorial_approval', resolved.actor, decision, {
       approval_id: row.id,
       article_version: article.article_version,
@@ -261,7 +275,11 @@ export function createApprovalService({ store, repos, now = () => new Date(), lo
     return ids;
   }
 
-  async function invalidate(articleId, { reason, actor, role = null } = {}) {
+  async function invalidate(articleId, options = {}) {
+    if (!store.inTransaction && transaction && txService) {
+      return transaction((txCtx) => txService(txCtx).invalidate(articleId, options));
+    }
+    const { reason, actor, role = null } = options;
     const resolved = await assertActorPermission(store, {
       actor, role, permission: 'article:approve_publication',
     });

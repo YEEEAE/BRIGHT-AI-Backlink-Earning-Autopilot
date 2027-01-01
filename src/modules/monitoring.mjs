@@ -41,7 +41,7 @@ function sameTarget(href, targetUrl) {
   } catch { return false; }
 }
 
-export function createMonitoringService({ store, fetcher, audit }) {
+export function createMonitoringService({ store, fetcher, audit, onVerified = null }) {
   async function register(input, { actor }) {
     const source = httpsUrl(String(input?.source_url || ''), 'source_url');
     // Reject localhost/private/reserved literal destinations at registration;
@@ -101,7 +101,11 @@ export function createMonitoringService({ store, fetcher, audit }) {
       lost_at: result.status === 'lost' ? (link.lost_at || now) : null,
     });
     await audit('backlink', id, 'check', actor, result.status, { changes });
-    return { backlink: updated, check: checkRow, changes };
+    const outcome = { backlink: updated, check: checkRow, changes };
+    if (result.status === 'live' && typeof onVerified === 'function') {
+      try { await onVerified(outcome); } catch { /* enrichment must not break monitoring */ }
+    }
+    return outcome;
   }
 
   return {

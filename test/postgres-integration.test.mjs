@@ -15,6 +15,10 @@ import { assertEvidenceIntegrity, numericEvidenceValue } from '../src/core/evide
 import { hashApiKey } from '../src/core/rbac.mjs';
 import { createWorker } from '../src/worker/worker.mjs';
 import { createScheduler } from '../src/worker/scheduler.mjs';
+import { createOutboxDispatcher } from '../src/worker/outbox-dispatcher.mjs';
+import { createFakeSender } from '../src/outreach/providers/fake.mjs';
+import { signWebhookPayload } from '../src/outreach/webhooks.mjs';
+import { verifySignedPayload } from '../src/outreach/crypto.mjs';
 import { createRateLimiter } from '../src/core/rate-limit.mjs';
 import {
   testEngine, seedTopicAndSource, approvedStatistic, fakeFetch, SOURCE_TEXT,
@@ -38,11 +42,19 @@ const oppInput = {
 
 const tag = () => randomUUID().slice(0, 8);
 
-async function pgEngine(t, { poolMax = 4, slug, name = 'PG Tenant' } = {}) {
+const P09_KEYS = {
+  contactEncryptionKey: '11'.repeat(32),
+  contactHashKey: '22'.repeat(32),
+  outreachUnsubscribeSecret: 'test-unsubscribe-secret-not-for-production',
+  outreachWebhookSecret: 'test-webhook-secret-not-for-production',
+};
+
+async function pgEngine(t, { poolMax = 4, slug, name = 'PG Tenant', config = {}, sender } = {}) {
   const s = slug || `pg-${tag()}`;
   const ctx = await testEngine({
     name, slug: s,
-    config: { databaseUrl: PG_URL, dbPoolMax: poolMax },
+    config: { databaseUrl: PG_URL, dbPoolMax: poolMax, ...config },
+    sender,
   });
   t.after(async () => { try { await ctx.platform.close(); } catch { /* closed */ } });
   return ctx;
@@ -1046,4 +1058,380 @@ test('PG-30 P08 database CHECK constraints reject unapproved MISSING evidence an
     client.release();
   }
   assert.ok(statistic.id);
+});
+
+// ---------------------------------------------------------------------------
+// P09 outreach governance, encryption, approvals, suppression and delivery
+// ---------------------------------------------------------------------------
+
+let p09Seq = 0;
+const p09ReviewScore = () => ({
+  factors: Object.fromEntries([
+    'topical_relevance', 'publisher_trustworthiness', 'real_audience',
+    'editorial_quality', 'placement_context', 'target_page_relevance',
+  ].map((key) => [key, {
+    evidence_class: 'OPERATOR_ESTIMATE', raw_value: 80, normalized_value: 80,
+    captured_at: new Date().toISOString(), explanation: 'synthetic P09 PG estimate',
+  }])),
+  vetoes: [],
+});
+
+async function pgApprovedOpportunity(ctx) {
+  p09Seq += 1;
+  const opp = await ctx.opportunities.create({
+    type: 'resource_page',
+    target_page_url: `https://example.org/p09/pg-${tag()}-${p09Seq}`,
+    title: 'P09 PG opportunity (synthetic)',
+    relevance: 90, authority_estimate: 70, editorial_fit: 80,
+    suggested_anchor: 'إحصائيات حوكمة الذكاء الاصطناعي',
+    suggested_target_url: 'https://example.com/research/shadow-ai-statistics/',
+  }, { actor: 'operator-1' });
+  await ctx.opportunities.scoring.score(opp.id, p09ReviewScore(), { actor: 'operator-1' });
+  await ctx.opportunities.transition(opp.id, 'qualified', { actor: 'operator-1' });
+  return ctx.opportunities.transition(opp.id, 'approved', { actor: 'reviewer-1' });
+}
+
+async function pgContact(ctx) {
+  p09Seq += 1;
+  return ctx.outreach.createContact({
+    email: `pg-editor-${tag()}-${p09Seq}@example.org`,
+    display_name: 'PG Synthetic Editor',
+    source_type: 'public_page',
+    source_url: 'https://example.org/pg-contact',
+    provenance: { source: 'public_page', source_url: 'https://example.org/pg-contact' },
+  }, { actor: 'operator-1' });
+}
+
+async function pgApprovedMessage(ctx, overrides = {}) {
+  const { approve = true, ...fixtures } = overrides;
+  p09Seq += 1;
+  const campaign = fixtures.campaign || await ctx.outreach.createCampaign({
+    name: `PG P09 Campaign ${tag()}-${p09Seq}`,
+  }, { actor: 'operator-1' });
+  const template = fixtures.template || await ctx.outreach.createTemplate({
+    name: `PG P09 Template ${tag()}-${p09Seq}`,
+    subject: 'اقتراح مرجع {{page}}',
+    body: 'مرحباً {{name}}،\n\nأعددنا {{asset}} موثقاً بالمصادر.\n\nشكراً.',
+  }, { actor: 'operator-1' });
+  const contact = fixtures.contact || await pgContact(ctx);
+  const opp = fixtures.opp || await pgApprovedOpportunity(ctx);
+  const message = await ctx.outreach.draftMessage({
+    campaignId: campaign.id,
+    opportunityId: opp.id,
+    templateId: template.id,
+    contactId: contact.id,
+    variables: { page: 'صفحة الموارد', name: 'فريق التحرير', asset: 'تقرير إحصائي' },
+  }, { actor: 'operator-1' });
+  await ctx.outreach.submitForApproval(message.id, { actor: 'operator-1' });
+  if (!approve) {
+    return {
+      campaign, template, contact, opp, message: await ctx.outreach.byId(message.id), approval: null,
+    };
+  }
+  const approved = await ctx.outreach.approveMessage(message.id, { actor: 'reviewer-1' });
+  return { campaign, template, contact, opp, message: approved.message, approval: approved };
+}
+
+function p09ManualPlatform(t, overrides = {}) {
+  return manualPlatform(t, { ...P09_KEYS, ...overrides });
+}
+
+test('PG-31 P09 tables have FORCE RLS, tenant-scoped writes and append-only grants', { skip }, async (t) => {
+  const ctx = await pgEngine(t);
+  const pool = ctx.platform.adapter.pool;
+  const allTables = [
+    'outreach_contacts', 'outreach_suppressions', 'outreach_template_versions',
+    'outreach_message_revisions', 'outreach_message_approvals',
+    'outreach_message_approval_invalidations', 'outreach_delivery_events',
+    'outreach_relationship_events',
+  ];
+  const appendOnly = allTables.filter((name) => name !== 'outreach_contacts');
+  const rls = await pool.query(`
+    SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relname = ANY($1::text[])
+    ORDER BY c.relname`, [allTables]);
+  assert.equal(rls.rows.length, allTables.length);
+  for (const row of rls.rows) {
+    assert.equal(row.relrowsecurity, true, `${row.relname} RLS`);
+    assert.equal(row.relforcerowsecurity, true, `${row.relname} FORCE RLS`);
+  }
+  for (const table of appendOnly) {
+    for (const privilege of ['SELECT', 'INSERT', 'UPDATE', 'DELETE']) {
+      const { rows } = await pool.query(
+        'SELECT has_table_privilege(current_user, $1, $2) AS ok', [table, privilege],
+      );
+      const expected = privilege === 'SELECT' || privilege === 'INSERT';
+      assert.equal(rows[0].ok, expected, `${table} ${privilege}`);
+    }
+  }
+  const contactUpdate = await pool.query(
+    "SELECT has_table_privilege(current_user, 'outreach_contacts', 'UPDATE') AS ok",
+  );
+  assert.equal(contactUpdate.rows[0].ok, true);
+
+  // No tenant context exposes zero rows from every P09 table.
+  for (const table of allTables) {
+    const raw = await pool.query(`SELECT count(*)::int AS n FROM ${table}`);
+    assert.equal(raw.rows[0].n, 0, `${table} leaks rows without tenant context`);
+  }
+});
+
+test('PG-32 P09 encrypted contacts and approvals persist across adapters, isolate tenants and refuse cross-tenant FKs', { skip }, async (t) => {
+  const writer = await pgEngine(t, { name: 'P09 Writer' });
+  const { message, contact, template, opp } = await pgApprovedMessage(writer);
+  const raw = await writer.store.get('outreach_contacts', contact.id);
+  assert.match(raw.email_ciphertext, /^v1\.[a-f0-9]{12}\./);
+  assert.ok(!raw.email_ciphertext.includes('pg-editor-'), 'ciphertext contains no plaintext');
+  assert.equal(raw.email, undefined, 'no plaintext email column exists');
+  assert.match(raw.email_hash, /^[a-f0-9]{64}$/);
+
+  const readerPlatform = p09ManualPlatform(t);
+  const reader = await readerPlatform.tenant(writer.tenant.id);
+  const readContact = await reader.outreach.getContact(contact.id);
+  assert.equal(readContact.email, undefined);
+  assert.equal(readContact.email_hash, contact.email_hash);
+  const readRaw = await reader.store.get('outreach_contacts', contact.id);
+  assert.equal(readRaw.email_ciphertext, raw.email_ciphertext);
+  const plaintext = reader.outreach.contacts.decrypt(readRaw);
+  assert.match(plaintext, /^pg-editor-.+@example\.org$/);
+  const readMessage = await reader.outreach.byId(message.id);
+  assert.equal(readMessage.status, 'approved');
+  assert.equal(readMessage.approval_id, message.approval_id);
+  const validity = await reader.outreach.approvalValidity(readMessage, { actor: 'reviewer-1' });
+  assert.equal(validity.valid, true, JSON.stringify(validity.reasons));
+  const token = String(readMessage.body).match(/\/api\/outreach\/unsubscribe\?token=([^\s]+)/);
+  assert.ok(token);
+  const payload = verifySignedPayload(decodeURIComponent(token[1]), P09_KEYS.outreachUnsubscribeSecret);
+  assert.equal(payload.contact_id, contact.id);
+  assert.equal(payload.tenant_id, writer.tenant.id);
+
+  const otherTenant = await readerPlatform.createTenant({ name: 'P09 Other', slug: `pg-p09-other-${tag()}` });
+  const other = await readerPlatform.tenant(otherTenant.id);
+  assert.equal(await other.outreach.byId(message.id), null);
+  await assert.rejects(() => other.outreach.getContact(contact.id), /not found/);
+  assert.equal((await other.outreach.listContacts()).length, 0);
+  assert.equal((await other.outreach.listMessages()).length, 0);
+  const otherCampaign = await other.outreach.createCampaign({
+    name: `PG Other Campaign ${tag()}`,
+  }, { actor: 'operator-1' });
+  await assert.rejects(() => other.outreach.processUnsubscribeToken(decodeURIComponent(token[1])),
+    /belongs to another tenant/);
+
+  // Composite FK (contact_id, tenant_id) refuses a cross-tenant reference at the database.
+  const client = await writer.platform.adapter.pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query("SELECT set_config('app.tenant_id', $1, true)", [otherTenant.id]);
+    await client.query('SAVEPOINT sp_fk');
+    await assert.rejects(() => client.query(
+      `INSERT INTO outreach_messages (tenant_id, campaign_id, contact_id, subject, body)
+       VALUES ($1, $2, $3, 'cross-tenant subject', 'cross-tenant body')`,
+      [otherTenant.id, otherCampaign.id, contact.id],
+    ), (e) => e.code === '23503');
+    await client.query('ROLLBACK TO SAVEPOINT sp_fk');
+    await client.query('ROLLBACK');
+  } finally {
+    client.release();
+  }
+  assert.ok(template.id && opp.id);
+});
+
+test('PG-33 P09 approvals are immutable, single-row under concurrency, invalidated on template change and rollback-safe', { skip }, async (t) => {
+  const ctx = await pgEngine(t);
+  const { message, template } = await pgApprovedMessage(ctx, { approve: false });
+  assert.equal(message.status, 'pending_approval');
+  const ctx2 = await ctx.platform.tenant(ctx.tenant.id);
+  const settled = await Promise.allSettled([
+    ctx.outreach.approveMessage(message.id, { actor: 'reviewer-1' }),
+    ctx2.outreach.approveMessage(message.id, { actor: 'reviewer-1' }),
+  ]);
+  const fulfilled = settled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+  assert.ok(fulfilled.length >= 1);
+  const approvalId = fulfilled[0].id;
+  for (const value of fulfilled) assert.equal(value.id, approvalId);
+  for (const rejected of settled.filter((r) => r.status === 'rejected')) {
+    assert.match(String(rejected.reason?.message), /pending_approval|approved|not found/i);
+  }
+  assert.equal(await ctx.store.count('outreach_message_approvals', {
+    where: [['message_id', 'eq', message.id]],
+  }), 1);
+
+  await assert.rejects(() => ctx.store.update('outreach_message_approvals', approvalId, {
+    decision: 'REJECTED',
+  }), /append-only/);
+  await assert.rejects(() => ctx.store.delete('outreach_message_approvals', approvalId),
+    /append-only/);
+
+  const versionsBefore = await ctx.outreach.listTemplateVersions(template.id);
+  assert.equal(versionsBefore.length, 1);
+  await ctx.outreach.createTemplateVersion(template.id, {
+    subject: 'اقتراح محدث: {{page}}',
+    body: 'مرحباً {{name}}،\n\nنسخة محدثة: {{asset}}.\n\nشكراً.',
+  }, { actor: 'operator-1' });
+  assert.equal((await ctx.outreach.listTemplateVersions(template.id)).length, 2);
+  const invalidatedMessage = await ctx.outreach.byId(message.id);
+  assert.equal(invalidatedMessage.status, 'draft');
+  assert.equal(invalidatedMessage.approval_id, null);
+  const invalidations = await ctx.outreach.approvalInvalidations(message.id);
+  assert.equal(invalidations.length, 1);
+  assert.equal(invalidations[0].approval_id, approvalId);
+  assert.equal(invalidations[0].reason_code, 'template_version_changed');
+  await assert.rejects(() => ctx.store.delete('outreach_message_approval_invalidations', invalidations[0].id),
+    /append-only/);
+
+  // A failed transaction rolls back contact creation and approval rows atomically.
+  // A second approved message is used to prove the approval invalidation rolls back.
+  const rollbackDraft = await pgApprovedMessage(ctx);
+  const freshContactCount = await ctx.store.count('outreach_contacts');
+  const freshApprovalCount = await ctx.store.count('outreach_message_approvals', {
+    where: [['message_id', 'eq', rollbackDraft.message.id]],
+  });
+  await assert.rejects(() => ctx.transaction(async (tx) => {
+    await tx.outreach.createContact({
+      email: `rollback-${tag()}-${++p09Seq}@example.org`,
+      source_type: 'public_page',
+      source_url: 'https://example.org/pg-rollback',
+      provenance: { source: 'public_page', source_url: 'https://example.org/pg-rollback' },
+    }, { actor: 'operator-1' });
+    await tx.outreach.invalidateApproval(rollbackDraft.message.id, {
+      actor: 'reviewer-1', reason: 'rollback test', reasonCode: 'rollback_test',
+    });
+    throw new Error('simulated P09 rollback');
+  }), /simulated P09 rollback/);
+  assert.equal(await ctx.store.count('outreach_contacts'), freshContactCount);
+  assert.equal(await ctx.store.count('outreach_message_approvals', {
+    where: [['message_id', 'eq', rollbackDraft.message.id]],
+  }), freshApprovalCount);
+  assert.equal((await ctx.outreach.byId(rollbackDraft.message.id)).status, 'approved');
+  assert.equal((await ctx.outreach.approvalInvalidations(rollbackDraft.message.id)).length, 0);
+});
+
+test('PG-34 P09 outbox delivery commits atomically, queues once under concurrency and dispatches once via FakeSender', { skip }, async (t) => {
+  const fake = createFakeSender({ provider: 'fake' });
+  const ctx = await pgEngine(t, {
+    name: 'P09 Delivery',
+    sender: fake,
+    config: {
+      outreachSendingEnabled: true,
+      outreachProvider: 'fake',
+      outreachDomainCooldownHours: 0,
+    },
+  });
+  const { message, opp } = await pgApprovedMessage(ctx);
+  assert.equal(ctx.platform.outreachSenderStatus().enabled, true);
+
+  // A rolled-back queue leaves no message state change and no outbox row.
+  await assert.rejects(() => ctx.transaction(async (tx) => {
+    await tx.outreach.sendMessage(message.id, { actor: 'operator-1' });
+    throw new Error('simulated P09 send rollback');
+  }), /simulated P09 send rollback/);
+  assert.equal((await ctx.outreach.byId(message.id)).status, 'approved');
+  assert.equal(await ctx.store.count('outbox_events', {
+    where: [['event_type', 'eq', 'outreach.email.send']],
+  }), 0);
+
+  // Concurrent queue attempts create a single outbox event and a single queued message state.
+  const ctx2 = await ctx.platform.tenant(ctx.tenant.id);
+  const settled = await Promise.allSettled([
+    ctx.outreach.sendMessage(message.id, { actor: 'operator-1' }),
+    ctx2.outreach.sendMessage(message.id, { actor: 'operator-1' }),
+  ]);
+  const queuedResults = settled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+  assert.equal(queuedResults.length, 1);
+  const rejectedResults = settled.filter((r) => r.status === 'rejected');
+  assert.equal(rejectedResults.length, 1);
+  assert.match(String(rejectedResults[0].reason?.message), /already queued|changed concurrently/);
+  assert.equal(queuedResults[0].status, 'queued');
+  const outboxEvents = await ctx.store.select('outbox_events', {
+    where: [['event_type', 'eq', 'outreach.email.send']],
+  });
+  assert.equal(outboxEvents.length, 1);
+  assert.equal(outboxEvents[0].idempotency_key,
+    `outreach-send:${message.id}:v1:${message.approval_id}`);
+
+  const dispatcher = createOutboxDispatcher({ platform: ctx.platform });
+  const outcome = await dispatcher.runOnce(`pg-p09-${tag()}`, { tenantId: ctx.tenant.id });
+  assert.equal(outcome.status, 'completed');
+  assert.equal(fake.sent.length, 1);
+  assert.equal(fake.sent[0].message_id, message.id);
+  const sent = await ctx.outreach.byId(message.id);
+  assert.equal(sent.status, 'sent');
+  assert.equal(sent.attempt_count, 1);
+  assert.match(sent.provider_ref, /^fake-/);
+  assert.equal((await ctx.opportunities.byId(opp.id)).status, 'in_outreach');
+  assert.equal(await dispatcher.runOnce(`pg-p09-${tag()}`, { tenantId: ctx.tenant.id }), null);
+  assert.equal(fake.sent.length, 1);
+
+  const readerPlatform = p09ManualPlatform(t);
+  const reader = await readerPlatform.tenant(ctx.tenant.id);
+  const readSent = await reader.outreach.byId(message.id);
+  assert.equal(readSent.status, 'sent');
+  assert.equal(readSent.provider_ref, sent.provider_ref);
+  const events = await reader.outreach.deliveryEvents(message.id);
+  assert.ok(events.some((e) => e.event_type === 'accepted'));
+});
+
+test('PG-35 P09 signed webhooks persist delivery, bounce suppression and relationship timeline across adapters', { skip }, async (t) => {
+  const fake = createFakeSender({ provider: 'fake' });
+  const ctx = await pgEngine(t, {
+    name: 'P09 Webhook',
+    sender: fake,
+    config: {
+      outreachSendingEnabled: true,
+      outreachProvider: 'fake',
+      outreachDomainCooldownHours: 0,
+    },
+  });
+  const { message, contact } = await pgApprovedMessage(ctx);
+  await ctx.outreach.sendMessage(message.id, { actor: 'operator-1' });
+  const dispatcher = createOutboxDispatcher({ platform: ctx.platform });
+  const outcome = await dispatcher.runOnce(`pg-p09-webhook-${tag()}`, { tenantId: ctx.tenant.id });
+  assert.equal(outcome.status, 'completed');
+  const ref = (await ctx.outreach.byId(message.id)).provider_ref;
+  assert.ok(ref);
+
+  const deliveredPayload = {
+    tenant_id: ctx.tenant.id, provider: 'fake', event: 'delivered',
+    event_id: `evt-delivered-${tag()}`, message_id: message.id,
+    provider_message_id: ref, occurred_at: new Date().toISOString(),
+  };
+  const deliveredSignature = signWebhookPayload(deliveredPayload, P09_KEYS.outreachWebhookSecret);
+  const delivered = await ctx.platform.handleOutreachWebhook({
+    provider: 'fake', payload: deliveredPayload, signature: deliveredSignature,
+  });
+  assert.equal(delivered.deduplicated, false);
+  const duplicate = await ctx.platform.handleOutreachWebhook({
+    provider: 'fake', payload: deliveredPayload, signature: deliveredSignature,
+  });
+  assert.equal(duplicate.deduplicated, true);
+
+  const bouncePayload = {
+    tenant_id: ctx.tenant.id, provider: 'fake', event: 'bounced',
+    event_id: `evt-bounce-${tag()}`, message_id: message.id,
+    provider_message_id: ref, bounce_type: 'hard',
+    reason: 'mailbox unavailable (synthetic)', occurred_at: new Date().toISOString(),
+  };
+  const bounced = await ctx.platform.handleOutreachWebhook({
+    provider: 'fake', payload: bouncePayload,
+    signature: signWebhookPayload(bouncePayload, P09_KEYS.outreachWebhookSecret),
+  });
+  assert.equal(bounced.deduplicated, false);
+
+  const readerPlatform = p09ManualPlatform(t);
+  const reader = await readerPlatform.tenant(ctx.tenant.id);
+  const readMessage = await reader.outreach.byId(message.id);
+  assert.equal(readMessage.status, 'bounced');
+  const events = await reader.outreach.deliveryEvents(message.id);
+  assert.equal(events.filter((e) => e.event_type === 'delivered').length, 1);
+  assert.ok(events.find((e) => e.event_type === 'delivered').signature_verified);
+  assert.ok(events.find((e) => e.event_type === 'bounced').signature_verified);
+  const suppressed = await reader.outreach.checkSuppression({ emailHash: contact.email_hash });
+  assert.equal(suppressed.suppressed, true);
+  assert.ok(suppressed.matched.some((row) => row.reason === 'hard_bounce'));
+  assert.equal((await reader.store.get('outreach_contacts', contact.id)).status, 'bounced');
+  const timeline = await reader.outreach.timeline({ contactId: contact.id });
+  assert.ok(timeline.some((e) => e.event_type === 'delivered'));
+  assert.ok(timeline.some((e) => e.event_type === 'bounced'));
+  assert.equal((await reader.outreach.analytics()).messages.bounced, 1);
 });

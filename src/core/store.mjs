@@ -24,6 +24,12 @@ export const TENANT_TABLES = [
   'research_content_briefs', 'research_article_claims',
   'research_editorial_validation_runs', 'research_article_approvals',
   'research_article_approval_invalidations',
+  // P09 outreach governance: encrypted contacts, suppression, template versions,
+  // immutable approval snapshots, delivery events and relationship history.
+  'outreach_contacts', 'outreach_suppressions', 'outreach_template_versions',
+  'outreach_message_revisions', 'outreach_message_approvals',
+  'outreach_message_approval_invalidations', 'outreach_delivery_events',
+  'outreach_relationship_events',
 ];
 // P05 platform-level tables (not tenant-owned): worker heartbeats and hashed
 // rate-limit buckets. They carry no tenant data or personal identifiers.
@@ -58,6 +64,16 @@ const UNIQUE = {
   research_article_claims: [['tenant_id', 'article_id', 'article_version', 'claim_key']],
   research_article_approvals: [['tenant_id', 'article_id', 'article_version', 'snapshot_sha256', 'decision']],
   research_article_approval_invalidations: [['tenant_id', 'approval_id']],
+  outreach_contacts: [['tenant_id', 'email_hash']],
+  outreach_suppressions: [['tenant_id', 'suppression_key']],
+  outreach_template_versions: [['tenant_id', 'template_id', 'version']],
+  outreach_message_revisions: [['tenant_id', 'message_id', 'message_version']],
+  outreach_message_approvals: [
+    ['tenant_id', 'message_id', 'message_version', 'recipient_hash', 'subject_hash', 'body_hash', 'decision'],
+  ],
+  outreach_message_approval_invalidations: [['tenant_id', 'approval_id']],
+  outreach_delivery_events: [['tenant_id', 'provider', 'provider_event_id']],
+  outreach_relationship_events: [],
 };
 
 const FK = {
@@ -99,6 +115,45 @@ const FK = {
     ['campaign_id', 'outreach_campaigns', false],
     ['opportunity_id', 'opportunities', true],
     ['template_id', 'outreach_templates', true],
+    ['contact_id', 'outreach_contacts', true],
+    ['template_version_id', 'outreach_template_versions', true],
+    ['approval_id', 'outreach_message_approvals', true],
+    ['scoring_run_id', 'opportunity_score_runs', true],
+    ['article_id', 'research_articles', true],
+    ['outbox_event_id', 'outbox_events', true],
+  ],
+  outreach_suppressions: [
+    ['campaign_id', 'outreach_campaigns', true],
+    ['message_id', 'outreach_messages', true],
+  ],
+  outreach_template_versions: [['template_id', 'outreach_templates', false]],
+  outreach_message_revisions: [
+    ['message_id', 'outreach_messages', false],
+    ['template_version_id', 'outreach_template_versions', true],
+  ],
+  outreach_message_approvals: [
+    ['message_id', 'outreach_messages', false],
+    ['contact_id', 'outreach_contacts', false],
+    ['opportunity_id', 'opportunities', false],
+    ['scoring_run_id', 'opportunity_score_runs', false],
+    ['template_id', 'outreach_templates', true],
+    ['template_version_id', 'outreach_template_versions', true],
+    ['article_id', 'research_articles', true],
+  ],
+  outreach_message_approval_invalidations: [
+    ['approval_id', 'outreach_message_approvals', false],
+    ['message_id', 'outreach_messages', false],
+  ],
+  outreach_delivery_events: [
+    ['message_id', 'outreach_messages', true],
+    ['campaign_id', 'outreach_campaigns', true],
+  ],
+  outreach_relationship_events: [
+    ['contact_id', 'outreach_contacts', true],
+    ['opportunity_id', 'opportunities', true],
+    ['campaign_id', 'outreach_campaigns', true],
+    ['message_id', 'outreach_messages', true],
+    ['backlink_id', 'backlinks', true],
   ],
   backlinks: [['opportunity_id', 'opportunities', true]],
   backlink_checks: [['backlink_id', 'backlinks', false]],
@@ -117,6 +172,9 @@ const APPEND_ONLY = new Set([
   'phase06_evidence', 'opportunity_score_runs', 'opportunity_score_factors', 'opportunity_score_vetoes',
   'research_editorial_validation_runs', 'research_article_approvals',
   'research_article_approval_invalidations',
+  'outreach_suppressions', 'outreach_template_versions', 'outreach_message_revisions',
+  'outreach_message_approvals', 'outreach_message_approval_invalidations',
+  'outreach_delivery_events', 'outreach_relationship_events',
 ]);
 
 export function isAppendOnly(table) { return APPEND_ONLY.has(table); }
@@ -162,6 +220,17 @@ export class Store {
       if (TENANT_TABLES.includes(table) && TENANT_TABLES.includes(refTable)
         && ref.tenant_id !== row.tenant_id) {
         throw err.forbidden(`${table}.${col} references another tenant's ${refTable} row`);
+      }
+    }
+    // P08 preflight (evidence referential integrity): a non-null
+    // research_article_claims.evidence_id must reference an existing
+    // evidence_records row (tenant_id, evidence_id) for the same tenant.
+    if (table === 'research_article_claims' && row.evidence_id !== null && row.evidence_id !== undefined) {
+      const found = [...this.tables.evidence_records.values()].some(
+        (ev) => ev.tenant_id === row.tenant_id && ev.evidence_id === row.evidence_id,
+      );
+      if (!found) {
+        throw err.validation('research_article_claims.evidence_id references a missing evidence_records row');
       }
     }
   }

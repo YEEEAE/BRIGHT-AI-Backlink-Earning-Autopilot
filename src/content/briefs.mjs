@@ -268,8 +268,14 @@ export function validateBriefInput(input, config) {
   };
 }
 
-export function createBriefService({ store, repos, config, now = () => new Date(), log }) {
+export function createBriefService({
+  store, repos, config, now = () => new Date(), log, transaction = null, txService = null,
+}) {
   const audit = log || (async () => {});
+  const runAtomic = (fn) => {
+    if (store.inTransaction || !transaction || !txService) return fn();
+    return transaction((txCtx) => fn(txService(txCtx)));
+  };
 
   async function byId(id) {
     const brief = await store.get('research_content_briefs', id);
@@ -277,7 +283,11 @@ export function createBriefService({ store, repos, config, now = () => new Date(
     return brief;
   }
 
-  async function create(input, { actor, role = null } = {}) {
+  async function create(input, options = {}) {
+    if (!store.inTransaction && transaction && txService) {
+      return transaction((txCtx) => txService(txCtx).create(input, options));
+    }
+    const { actor, role = null } = options;
     if (typeof actor !== 'string' || !actor.trim()) throw err.unauthorized('authenticated actor required');
     await assertActorPermission(store, { actor, role, permission: 'content_brief:create' });
     const { brief, unknown_metrics } = validateBriefInput(input, config);
@@ -297,7 +307,11 @@ export function createBriefService({ store, repos, config, now = () => new Date(
     return { ...row, unknown_metrics };
   }
 
-  async function transition(id, { decision, actor, role = null, reason = null } = {}) {
+  async function transition(id, options = {}) {
+    if (!store.inTransaction && transaction && txService) {
+      return transaction((txCtx) => txService(txCtx).transition(id, options));
+    }
+    const { decision, actor, role = null, reason = null } = options;
     if (typeof actor !== 'string' || !actor.trim()) throw err.unauthorized('authenticated actor required');
     if (!['submit_review', 'approved', 'rejected'].includes(decision)) {
       throw err.validation('decision must be submit_review, approved or rejected');

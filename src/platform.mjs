@@ -35,6 +35,9 @@ import { createClaimService } from './content/claims.mjs';
 import { createValidationService } from './content/validation.mjs';
 import { createApprovalService } from './content/approval.mjs';
 import { createContentGenerationService } from './content/generation.mjs';
+import { resolveSender } from './outreach/providers/index.mjs';
+import { verifySignedPayload } from './outreach/crypto.mjs';
+import { verifyWebhookSignature } from './outreach/webhooks.mjs';
 
 function defaultAdapter(config, now) {
   if (config.databaseUrl) {
@@ -63,6 +66,7 @@ export function createPlatform({
   });
   const brightAi = createBrightAiClient({ config, fetchImpl });
   const db = adapter || defaultAdapter(config, now);
+  const senderResolution = resolveSender({ config, injected: sender });
 
   const platform = {
     config, fetcher, brightAi,
@@ -70,6 +74,9 @@ export function createPlatform({
     storageKind: db.kind,
     createTenant, listTenants, listActiveTenants, tenant, createActor, listActors,
     issueApiKey, revokeApiKey, authenticateApiKey, close,
+    outreachSenderEnabled: () => Boolean(senderResolution.enabled),
+    outreachSenderStatus: () => senderResolution,
+    handleOutreachUnsubscribe, handleOutreachWebhook,
   };
   const readiness = createReadiness({ platform, config, now });
   platform.readiness = () => readiness.snapshot();
@@ -81,6 +88,14 @@ export function createPlatform({
         entity_type: entityType, entity_id: String(entityId), action, actor, result, details,
       });
     const repos = createRepositories(scoped);
+    // P08 preflight hardening: every multi-write service operation runs inside
+    // one tenant-scoped transaction. The tx branch rebuilds a full tenant
+    // context bound to the transaction adapter, so service boundaries are
+    // atomic even when called directly without an HTTP route transaction.
+    const transaction = (fn) => scoped.transaction(async (txScoped) => {
+      const txCtx = buildTenantContext(tenantId, tenantRow, txScoped);
+      return fn(txCtx);
+    });
     const outbox = createOutboxService({
       store: scoped,
       now,
@@ -95,19 +110,44 @@ export function createPlatform({
       repos, config, provider: provider ?? createAiProvider({ config, fetchImpl }),
     });
     const verification = createVerificationService({ repos, fetcher });
-    const articles = createArticleService({ repos, config, now, audit });
-    const briefs = createBriefService({ store: scoped, repos, config, now, log: audit });
-    const claims = createClaimService({ store: scoped, repos, now, log: audit });
-    const validation = createValidationService({ store: scoped, repos, config, now, log: audit });
-    const approvals = createApprovalService({ store: scoped, repos, now, log: audit });
+    const articles = createArticleService({
+      repos, config, now, audit, transaction, txService: (c) => c.articles,
+    });
+    const briefs = createBriefService({
+      store: scoped, repos, config, now, log: audit, transaction, txService: (c) => c.briefs,
+    });
+    const claims = createClaimService({
+      store: scoped, repos, now, log: audit, transaction, txService: (c) => c.claims,
+    });
+    const validation = createValidationService({
+      store: scoped, repos, config, now, log: audit, transaction, txService: (c) => c.validation,
+    });
+    const approvals = createApprovalService({
+      store: scoped, repos, now, log: audit, transaction, txService: (c) => c.approvals,
+    });
     const generation = createContentGenerationService({
       store: scoped, repos, config, now, log: audit, claimService: claims,
+      transaction, txService: (c) => c.generation,
     });
     const jobs = createJobService({ repos, config, now });
     const refresh = createRefreshService({ repos, fetcher, verification });
     const opportunities = createOpportunityService({ store: scoped, audit });
-    const outreach = createOutreachService({ store: scoped, config, audit, sender, opportunities });
-    const monitoring = createMonitoringService({ store: scoped, fetcher, audit });
+    const outreach = createOutreachService({
+      store: scoped, config, audit, sender, senderResolution, opportunities, outbox, now,
+      transaction, txService: (c) => c.outreach,
+    });
+    const monitoring = createMonitoringService({
+      store: scoped, fetcher, audit,
+      onVerified: async (result) => {
+        // P09: a verified live check promotes a matching reported placement and
+        // records the relationship timeline event (earned only after verification).
+        try {
+          await outreach.recordBacklinkVerified(result);
+        } catch {
+          // Relationship enrichment must never break the backlink check itself.
+        }
+      },
+    });
     const phase06 = createPhase06Services({ store: scoped, repos, audit, fetcher, providerAdapters: discoveryProviders, maxCsvBytes: config.analyticsCsvMaxBytes, now });
 
     const jobHandlers = createJobHandlers({
@@ -153,12 +193,7 @@ export function createPlatform({
       jobs, refresh, opportunities, outreach, monitoring, outbox,
       ...phase06,
       jobHandlers, health, audit, fetcher, brightAi, platform,
-      async transaction(fn) {
-        return scoped.transaction(async (txScoped) => {
-          const txCtx = buildTenantContext(tenantId, tenantRow, txScoped);
-          return fn(txCtx);
-        });
-      },
+      transaction,
     };
     return ctx;
   }
@@ -235,6 +270,38 @@ export function createPlatform({
       actor_name: row.actor_name, role: row.role,
       key_id: row.key_id, key_hint: row.key_hint,
     };
+  }
+
+  async function handleOutreachUnsubscribe(token) {
+    if (!config.outreachUnsubscribeSecret) {
+      throw err.disabled('AUTOPILOT_OUTREACH_UNSUBSCRIBE_SECRET is not configured');
+    }
+    const payload = verifySignedPayload(token, config.outreachUnsubscribeSecret);
+    if (payload?.typ !== 'outreach_unsubscribe' || !payload.tenant_id) {
+      throw err.validation('unsubscribe token is invalid');
+    }
+    const tenantRow = await db.get('tenants', payload.tenant_id);
+    if (!tenantRow || tenantRow.status !== 'active') throw err.notFound('tenant');
+    const ctx = await tenant(payload.tenant_id);
+    return ctx.outreach.processUnsubscribeToken(token);
+  }
+
+  async function handleOutreachWebhook({
+    provider, payload, signature, rawBody = null,
+  } = {}) {
+    if (!config.outreachWebhookSecret) {
+      throw err.disabled('AUTOPILOT_OUTREACH_WEBHOOK_SECRET is not configured');
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !payload.tenant_id) {
+      throw err.validation('webhook payload must include tenant_id');
+    }
+    verifyWebhookSignature({
+      payload, rawBody, signature, secret: config.outreachWebhookSecret,
+    });
+    const tenantRow = await db.get('tenants', payload.tenant_id);
+    if (!tenantRow || tenantRow.status !== 'active') throw err.notFound('tenant');
+    const ctx = await tenant(payload.tenant_id);
+    return ctx.outreach.handleWebhook({ provider, payload, signature, rawBody });
   }
 
   async function close() { await db.close(); }

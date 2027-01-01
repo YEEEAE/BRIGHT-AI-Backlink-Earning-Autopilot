@@ -30,8 +30,11 @@ const workerId = config.workerId || `${hostname()}-${process.pid}-${randomUUID()
 const logger = createLogger({
   service: 'autopilot-worker',
   workerId,
-  secrets: [config.operatorToken, config.brightAiApiKey, config.aiApiKey, config.databaseUrl]
-    .filter(Boolean),
+  secrets: [
+    config.operatorToken, config.brightAiApiKey, config.aiApiKey, config.databaseUrl,
+    config.contactEncryptionKey, config.contactHashKey, ...(config.contactEncryptionPreviousKeys || []),
+    config.outreachUnsubscribeSecret, config.outreachWebhookSecret,
+  ].filter(Boolean),
 });
 
 const platform = createPlatform({ config });

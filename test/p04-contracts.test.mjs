@@ -249,7 +249,7 @@ test('outbox: transaction atomicity rolls back both originating write and outbox
 
 test('migrations: registry loads ordered migrations with stable checksums', () => {
   const migrations = loadMigrations();
-  assert.deepEqual(migrations.map((m) => m.version), ['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010']);
+  assert.deepEqual(migrations.map((m) => m.version), ['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010', '0011']);
   assert.equal(migrations[0].name, 'tenants_research');
   assert.equal(migrations[3].name, 'evidence_rbac_outbox');
   assert.equal(migrations[4].name, 'workers_scheduler_ratelimit');
@@ -258,6 +258,7 @@ test('migrations: registry loads ordered migrations with stable checksums', () =
   assert.equal(migrations[7].name, 'analytics_import_error_report');
   assert.equal(migrations[8].name, 'opportunity_scoring_v2');
   assert.equal(migrations[9].name, 'content_intelligence');
+  assert.equal(migrations[10].name, 'outreach_governance');
   for (const m of migrations) {
     assert.match(m.checksum, /^[a-f0-9]{64}$/);
     assert.equal(m.checksum, checksum(m.sql));
@@ -318,7 +319,7 @@ test('migrations: status reports pending/applied/checksum mismatch/missing from 
   });
   const status = await migrationStatus({ client });
   assert.deepEqual(status.applied, ['0001']);
-  assert.deepEqual(status.pending, ['0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010']);
+  assert.deepEqual(status.pending, ['0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010', '0011']);
   assert.deepEqual(status.mismatched, ['0002']);
   assert.ok(status.rows.some((r) => r.version === '0000' && r.state === 'missing_from_registry'));
 });
@@ -348,12 +349,12 @@ test('migrations: applies pending in order, idempotent re-run skips applied, fai
   const migrations = loadMigrations();
   const fresh = fakeMigrationClient();
   const result = await runMigrations({ client: fresh, appliedBy: 'unit-test' });
-  assert.deepEqual(result.applied, ['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010']);
+  assert.deepEqual(result.applied, ['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010', '0011']);
   assert.deepEqual(result.skipped, []);
   const inserted = fresh.calls.filter((c) => c.sql.startsWith('INSERT INTO schema_migrations'));
-  assert.deepEqual(inserted.map((c) => c.params[0]), ['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010']);
-  assert.equal(fresh.calls.filter((c) => c.sql === 'BEGIN').length, 10);
-  assert.equal(fresh.calls.filter((c) => c.sql === 'COMMIT').length, 10);
+  assert.deepEqual(inserted.map((c) => c.params[0]), ['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010', '0011']);
+  assert.equal(fresh.calls.filter((c) => c.sql === 'BEGIN').length, 11);
+  assert.equal(fresh.calls.filter((c) => c.sql === 'COMMIT').length, 11);
 
   const applied = migrations.map((m) => ({
     version: m.version, name: m.name, checksum: m.checksum, applied_at: new Date(), applied_by: 'unit-test',
@@ -361,7 +362,7 @@ test('migrations: applies pending in order, idempotent re-run skips applied, fai
   const rerun = fakeMigrationClient({ applied });
   const again = await runMigrations({ client: rerun });
   assert.deepEqual(again.applied, []);
-  assert.deepEqual(again.skipped, ['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010']);
+  assert.deepEqual(again.skipped, ['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010', '0011']);
   assert.ok(!rerun.calls.some((c) => c.sql === 'BEGIN'), 'no migration is re-applied');
 
   const failing = fakeMigrationClient({ failOn: 'CREATE TABLE evidence_records' });

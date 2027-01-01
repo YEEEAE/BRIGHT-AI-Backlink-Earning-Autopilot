@@ -108,16 +108,22 @@ function renderArticle({ topic, statistics, sourcesById, productLinks, siteOrigi
 }
 
 export function createArticleService({
-  repos, config, now = () => new Date(), audit = null,
+  repos, config, now = () => new Date(), audit = null, transaction = null, txService = null,
 }) {
   const logAudit = audit || (async () => {});
+  const inTransaction = () => Boolean(repos.store?.inTransaction);
 
   async function approvedStatistics(topicId) {
     return (await repos.statistics.byTopic(topicId))
       .filter((s) => s.verification_status === 'APPROVED_FOR_PUBLICATION');
   }
 
-  async function generateArticle(topicId, { actor, slug = null }) {
+  async function generateArticle(topicId, options = {}) {
+    if (inTransaction() || !transaction || !txService) return _generateArticleImpl(topicId, options);
+    return transaction((txCtx) => txService(txCtx)._generateArticleImpl(topicId, options));
+  }
+
+  async function _generateArticleImpl(topicId, { actor, slug = null }) {
     const topic = await repos.topics.byId(topicId);
     if (!topic) throw err.notFound('topic');
     const statistics = await approvedStatistics(topicId);
@@ -145,12 +151,22 @@ export function createArticleService({
           approval_ids: invalidations.map((r) => r.approval_id),
         });
       }
-      article = await repos.articles.update(existing.id, {
+      // Optimistic concurrency: only regenerate from the exact version read.
+      // A concurrent regeneration/publication that already changed the row
+      // makes this update match zero rows and the transaction rolls back.
+      const bumped = await repos.store.updateWhere('research_articles', [
+        ['id', 'eq', existing.id],
+        ['article_version', 'eq', existing.article_version],
+      ], {
         content_html: content,
         article_version: existing.article_version + 1,
         publication_status: existing.publication_status === 'published' ? 'in_review' : existing.publication_status,
         last_reviewed_at: now().toISOString(),
       });
+      if (bumped.length !== 1) {
+        throw err.conflict('article changed concurrently during regeneration; retry');
+      }
+      article = bumped[0];
       await repos.articles.unlinkAll(article.id);
     } else {
       article = await repos.articles.create({
@@ -173,7 +189,12 @@ export function createArticleService({
     return article;
   }
 
-  async function publishArticle(articleId, { actor, role = null } = {}) {
+  async function publishArticle(articleId, options = {}) {
+    if (inTransaction() || !transaction || !txService) return _publishArticleImpl(articleId, options);
+    return transaction((txCtx) => txService(txCtx)._publishArticleImpl(articleId, options));
+  }
+
+  async function _publishArticleImpl(articleId, { actor, role = null }) {
     // Service-layer reviewer RBAC: routes also check, but the gate must hold
     // for every caller.
     await assertActorPermission(repos.store, {
@@ -250,12 +271,40 @@ export function createArticleService({
     }
 
     const timestamp = now();
-    const published = await repos.articles.update(articleId, {
+    const patch = {
       publication_status: 'published',
       published_at: article.published_at || timestamp.toISOString(),
       last_reviewed_at: timestamp.toISOString(),
       next_review_at: new Date(timestamp.getTime() + 30 * 24 * 3600 * 1000).toISOString(),
+    };
+    // Conditional publication: the row must still be at the exact version and
+    // snapshot that was validated/approved. If a concurrent regeneration
+    // changed the article after validation, zero rows match and publication is
+    // refused instead of publishing an unapproved version.
+    let published = null;
+    if (typeof repos.store.updateWhere === 'function') {
+      const rows = await repos.store.updateWhere('research_articles', [
+        ['id', 'eq', articleId],
+        ['article_version', 'eq', article.article_version],
+      ], patch);
+      if (rows.length !== 1) {
+        throw err.conflict('article changed during publication; the approved version is stale; publish refused');
+      }
+      published = rows[0];
+    } else {
+      published = await repos.articles.update(articleId, patch);
+    }
+    // Post-update snapshot confirmation inside the same transaction.
+    const afterArticle = await repos.articles.byId(articleId);
+    const afterClaims = await repos.store.select('research_article_claims', {
+      where: [['article_id', 'eq', articleId], ['article_version', 'eq', published.article_version]],
+      orderBy: [['claim_key', 'asc']],
     });
+    const afterHashes = computeArticleHashes(afterArticle, afterClaims);
+    if (afterHashes.snapshot_sha256 !== hashes.snapshot_sha256
+      || afterArticle.article_version !== article.article_version) {
+      throw err.conflict('article content changed during publication; publish refused');
+    }
     await repos.log('article', articleId, 'publish', actor, 'ok', {
       canonical: published.canonical_url,
       article_version: published.article_version,
@@ -265,5 +314,8 @@ export function createArticleService({
     return published;
   }
 
-  return { generateArticle, publishArticle, approvedStatistics };
+  return {
+    generateArticle, publishArticle, approvedStatistics,
+    _generateArticleImpl, _publishArticleImpl,
+  };
 }

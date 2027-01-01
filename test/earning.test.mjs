@@ -6,6 +6,8 @@ import { policyViolation } from '../src/modules/opportunities.mjs';
 import { renderTemplate } from '../src/modules/outreach.mjs';
 import { parseAnchors, classifyRel } from '../src/modules/monitoring.mjs';
 import { createRouter } from '../src/api/routes.mjs';
+import { createOutboxDispatcher } from '../src/worker/outbox-dispatcher.mjs';
+import { createFakeSender } from '../src/outreach/providers/fake.mjs';
 
 const oppInput = {
   type: 'resource_page', target_page_url: 'https://example.org/resources/ai-governance',
@@ -62,45 +64,66 @@ test('outreach: drafting never sends; approval + adapter + flag all required', a
   const opp = await ctx.opportunities.create(oppInput, { actor: 'op' });
   await makeReviewEligible(ctx, opp.id);
   await ctx.opportunities.transition(opp.id, 'qualified', { actor: 'op' });
-  await ctx.opportunities.transition(opp.id, 'approved', { actor: 'human-1' });
+  await ctx.opportunities.transition(opp.id, 'approved', { actor: 'reviewer-1' });
   const campaign = await ctx.outreach.createCampaign({ name: 'Test campaign' }, { actor: 'op' });
   const template = await ctx.outreach.createTemplate({
     name: 'Resource suggestion (test)',
     subject: 'اقتراح إضافة مرجع إلى {{page}}',
     body: 'مرحباً {{name}}، أعددنا {{asset}} موثقاً بالمصادر.',
   }, { actor: 'op' });
+  const contact = await ctx.outreach.createContact({
+    email: 'newsroom@example.org',
+    source_type: 'public_page',
+    source_url: 'https://example.org/contact',
+    provenance: { source: 'public_page', source_url: 'https://example.org/contact' },
+  }, { actor: 'operator-1' });
   const msg = await ctx.outreach.draftMessage({
     campaignId: campaign.id, opportunityId: opp.id, templateId: template.id,
+    contactId: contact.id,
     variables: { page: 'صفحة الموارد', name: 'فريق التحرير', asset: 'تقرير إحصائي' },
-  }, { actor: 'op' });
+  }, { actor: 'operator-1' });
   assert.equal(msg.status, 'draft');
   await assert.rejects(() => ctx.outreach.sendMessage(msg.id, { actor: 'op' }), /human-approved/);
-  await ctx.outreach.submitForApproval(msg.id, { actor: 'op' });
-  await ctx.outreach.approveMessage(msg.id, { actor: 'human-1' });
+  await ctx.outreach.submitForApproval(msg.id, { actor: 'operator-1' });
+  await ctx.outreach.approveMessage(msg.id, { actor: 'reviewer-1' });
   await assert.rejects(() => ctx.outreach.sendMessage(msg.id, { actor: 'op' }), /sending is disabled/);
   assert.equal((await ctx.outreach.byId(msg.id)).status, 'approved'); // nothing sent
 });
 
-test('outreach: with fake sender + flag, approved message sends once', async () => {
-  const sent = [];
+test('outreach: with fake sender + flag, approved message queues and sends once via outbox', async () => {
+  const fake = createFakeSender({ provider: 'fake' });
   const ctx = await testEngine({
-    config: { outreachSendingEnabled: true },
-    sender: { send: async (m) => { sent.push(m); return { ref: 'test-ref-1' }; } },
+    config: { outreachSendingEnabled: true, outreachProvider: 'fake' },
+    sender: fake,
   });
   const opp = await ctx.opportunities.create(oppInput, { actor: 'op' });
   await makeReviewEligible(ctx, opp.id);
   await ctx.opportunities.transition(opp.id, 'qualified', { actor: 'op' });
-  await ctx.opportunities.transition(opp.id, 'approved', { actor: 'human-1' });
+  await ctx.opportunities.transition(opp.id, 'approved', { actor: 'reviewer-1' });
   const campaign = await ctx.outreach.createCampaign({ name: 'Test 2' }, { actor: 'op' });
+  const contact = await ctx.outreach.createContact({
+    email: 'editorial@example.org',
+    source_type: 'public_page',
+    source_url: 'https://example.org/team',
+    provenance: { source: 'public_page', source_url: 'https://example.org/team' },
+  }, { actor: 'operator-1' });
   const msg = await ctx.outreach.draftMessage({
-    campaignId: campaign.id, opportunityId: opp.id,
+    campaignId: campaign.id, opportunityId: opp.id, contactId: contact.id,
     variables: { subject: 'Test subject', body: 'Test body' },
-  }, { actor: 'op' });
-  await ctx.outreach.approveMessage(msg.id, { actor: 'human-1' });
-  const result = await ctx.outreach.sendMessage(msg.id, { actor: 'op' });
-  assert.equal(result.status, 'sent');
-  assert.equal(sent.length, 1);
+  }, { actor: 'operator-1' });
+  await ctx.outreach.submitForApproval(msg.id, { actor: 'operator-1' });
+  await ctx.outreach.approveMessage(msg.id, { actor: 'reviewer-1' });
+  const result = await ctx.outreach.sendMessage(msg.id, { actor: 'operator-1' });
+  assert.equal(result.status, 'queued');
+  const dispatcher = createOutboxDispatcher({ platform: ctx.platform });
+  const outcome = await dispatcher.runOnce('test-dispatcher', { tenantId: ctx.tenant.id });
+  assert.equal(outcome.status, 'completed');
+  assert.equal(fake.sent.length, 1);
+  assert.equal((await ctx.outreach.byId(msg.id)).status, 'sent');
   assert.equal((await ctx.opportunities.byId(opp.id)).status, 'in_outreach');
+  // A completed outbox event is never dispatched (or sent) a second time.
+  assert.equal(await dispatcher.runOnce('test-dispatcher', { tenantId: ctx.tenant.id }), null);
+  assert.equal(fake.sent.length, 1);
 });
 
 test('template rendering refuses missing variables', () => {

@@ -12,8 +12,11 @@ import { createRouter } from './routes.mjs';
 const config = loadConfig();
 const logger = createLogger({
   service: 'autopilot-api',
-  secrets: [config.operatorToken, config.brightAiApiKey, config.aiApiKey, config.databaseUrl]
-    .filter(Boolean),
+  secrets: [
+    config.operatorToken, config.brightAiApiKey, config.aiApiKey, config.databaseUrl,
+    config.contactEncryptionKey, config.contactHashKey, ...(config.contactEncryptionPreviousKeys || []),
+    config.outreachUnsubscribeSecret, config.outreachWebhookSecret,
+  ].filter(Boolean),
 });
 const platform = createPlatform({ config });
 const router = createRouter(platform);
@@ -21,6 +24,7 @@ const router = createRouter(platform);
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   let body = {};
+  let rawBody = null;
   if (req.method !== 'GET') {
     const chunks = [];
     let size = 0;
@@ -32,7 +36,8 @@ const server = createServer(async (req, res) => {
       }
       chunks.push(chunk);
     }
-    try { body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}; }
+    rawBody = chunks.length ? Buffer.concat(chunks).toString('utf8') : '';
+    try { body = rawBody ? JSON.parse(rawBody) : {}; }
     catch {
       res.writeHead(400, { 'content-type': 'application/json' }).end('{"error":"invalid JSON"}');
       return;
@@ -41,7 +46,7 @@ const server = createServer(async (req, res) => {
   try {
     const { status, json } = await router.handle({
       method: req.method, path: url.pathname,
-      query: Object.fromEntries(url.searchParams), headers: req.headers, body,
+      query: Object.fromEntries(url.searchParams), headers: req.headers, body, rawBody,
       remoteAddress: req.socket.remoteAddress,
     });
     res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(json));

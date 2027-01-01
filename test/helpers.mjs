@@ -33,6 +33,11 @@ export async function testEngine(overrides = {}) {
     brandName: 'Test Brand',
     siteOrigin: 'https://example.com',
     internalLinks: [{ keywords: ['shadow ai'], label: 'Test Product', path: '/products/test/' }],
+    // Synthetic P09 keys used only by tests; production provides its own env.
+    contactEncryptionKey: '11'.repeat(32),
+    contactHashKey: '22'.repeat(32),
+    outreachUnsubscribeSecret: 'test-unsubscribe-secret-not-for-production',
+    outreachWebhookSecret: 'test-webhook-secret-not-for-production',
     ...(overrides.config || {}),
   };
   const platform = createPlatform({

@@ -712,7 +712,9 @@ export function validateArticleContent({
   return report;
 }
 
-export function createValidationService({ store, repos, config, now = () => new Date(), log }) {
+export function createValidationService({
+  store, repos, config, now = () => new Date(), log, transaction = null, txService = null,
+}) {
   const audit = log || (async () => {});
 
   async function gather(articleId) {
@@ -749,7 +751,11 @@ export function createValidationService({ store, repos, config, now = () => new 
     };
   }
 
-  async function validate(articleId, { actor, role = null } = {}) {
+  async function validate(articleId, options = {}) {
+    if (!store.inTransaction && transaction && txService) {
+      return transaction((txCtx) => txService(txCtx).validate(articleId, options));
+    }
+    const { actor, role = null } = options;
     if (typeof actor !== 'string' || !actor.trim()) throw err.unauthorized('authenticated actor required');
     await assertActorPermission(store, { actor, role, permission: 'editorial:validate' });
     const data = await gather(articleId);

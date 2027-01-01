@@ -30,6 +30,26 @@ export function loadConfig(env = process.env) {
     // Outreach sending: requires an injected sender adapter AND this flag AND
     // per-message human approval. No adapter ships enabled.
     outreachSendingEnabled: env.AUTOPILOT_OUTREACH_SENDING_ENABLED === 'true',
+    // P09 contact privacy: application-layer AES-256-GCM key (32-byte
+    // base64/base64url/hex), optional previous keys for rotation, and an
+    // independent HMAC key for normalized lookup hashes. Missing keys make
+    // email storage and sending fail closed.
+    contactEncryptionKey: env.AUTOPILOT_CONTACT_ENCRYPTION_KEY || null,
+    contactEncryptionPreviousKeys: String(env.AUTOPILOT_CONTACT_ENCRYPTION_PREVIOUS_KEYS || '')
+      .split(',').map((s) => s.trim()).filter(Boolean),
+    contactHashKey: env.AUTOPILOT_CONTACT_HASH_KEY || null,
+    // Signed unsubscribe tokens and provider webhook signatures.
+    outreachUnsubscribeSecret: env.AUTOPILOT_OUTREACH_UNSUBSCRIBE_SECRET || null,
+    outreachWebhookSecret: env.AUTOPILOT_OUTREACH_WEBHOOK_SECRET || null,
+    // Provider selection: no real provider ships. 'fake' is only accepted when
+    // a test sender was explicitly injected by the composition root.
+    outreachProvider: env.AUTOPILOT_OUTREACH_PROVIDER || null,
+    // Conservative delivery limits (all enforced at queue and worker time).
+    outreachTenantDailyLimit: Math.max(0, Number(env.AUTOPILOT_OUTREACH_DAILY_TENANT_LIMIT || 20)),
+    outreachCampaignDailyLimit: Math.max(0, Number(env.AUTOPILOT_OUTREACH_DAILY_CAMPAIGN_LIMIT || 10)),
+    outreachDomainCooldownHours: Math.max(0, Number(env.AUTOPILOT_OUTREACH_DOMAIN_COOLDOWN_HOURS || 24)),
+    outreachFollowUpEnabled: env.AUTOPILOT_OUTREACH_FOLLOWUP_ENABLED === 'true',
+    outreachSelfApprovalAllowed: env.AUTOPILOT_OUTREACH_SELF_APPROVAL_ALLOWED === 'true',
     // Platform-admin token: only guards tenant/actor/key provisioning routes.
     // Tenant resources require a tenant-bound actor API key (RBAC).
     operatorToken: env.AUTOPILOT_OPERATOR_TOKEN || null,

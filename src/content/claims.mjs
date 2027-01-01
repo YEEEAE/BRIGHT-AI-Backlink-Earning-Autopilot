@@ -320,10 +320,16 @@ function normalizeReviewProviderMetric(value, field) {
   return { provider, metric_definition, extracted_at: new Date(extracted_at).toISOString(), source_property };
 }
 
-export function createClaimService({ store, repos, now = () => new Date(), log }) {
+export function createClaimService({
+  store, repos, now = () => new Date(), log, transaction = null, txService = null,
+}) {
   const audit = log || (async () => {});
 
-  async function createForVersion({ articleId, articleVersion, claims, actor, role = null }) {
+  async function createForVersion(input) {
+    if (!store.inTransaction && transaction && txService) {
+      return transaction((txCtx) => txService(txCtx).createForVersion(input));
+    }
+    const { articleId, articleVersion, claims, actor, role = null } = input;
     await assertActorPermission(store, { actor, role, permission: 'claim:create' });
     const article = await store.get('research_articles', articleId);
     if (!article) throw err.notFound('article');
@@ -377,9 +383,13 @@ export function createClaimService({ store, repos, now = () => new Date(), log }
     return byKey[0] || null;
   }
 
-  async function review(articleId, claimId, {
-    decision, actor, role = null, note = null, evidence_id = null, provider_metric = null,
-  } = {}) {
+  async function review(articleId, claimId, options = {}) {
+    if (!store.inTransaction && transaction && txService) {
+      return transaction((txCtx) => txService(txCtx).review(articleId, claimId, options));
+    }
+    const {
+      decision, actor, role = null, note = null, evidence_id = null, provider_metric = null,
+    } = options;
     if (typeof actor !== 'string' || !actor.trim()) throw err.unauthorized('authenticated reviewer required');
     const permission = decision === 'request_evidence' ? 'claim:request_evidence' : 'claim:review';
     await assertActorPermission(store, { actor, role, permission });
@@ -474,9 +484,13 @@ export function createClaimService({ store, repos, now = () => new Date(), log }
     return updated;
   }
 
-  async function markStaleForArticle(articleId, {
-    version = null, reason = 'source evidence changed; re-review required', actor = 'system',
-  } = {}) {
+  async function markStaleForArticle(articleId, options = {}) {
+    if (!store.inTransaction && transaction && txService) {
+      return transaction((txCtx) => txService(txCtx).markStaleForArticle(articleId, options));
+    }
+    const {
+      version = null, reason = 'source evidence changed; re-review required', actor = 'system',
+    } = options;
     const article = await store.get('research_articles', articleId);
     if (!article) return [];
     const targetVersion = version ?? article.article_version;

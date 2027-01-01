@@ -13,7 +13,15 @@ const OPERATOR = [
   'evidence:read', 'evidence:create',
   'opportunity:read', 'opportunity:create', 'opportunity:update', 'opportunity:score', 'opportunity:scores:read',
   'outreach:read', 'outreach:write', 'outreach:draft', 'outreach:submit',
-  'outreach:send', 'outreach:update',
+  'outreach:send', 'outreach:queue', 'outreach:update',
+  // P09 outreach governance: operators manage contacts/campaigns/templates,
+  // suppression intake and delivery, but cannot approve or reject messages.
+  'outreach:contact:read', 'outreach:contact:create', 'outreach:contact:update',
+  'outreach:suppression:read', 'outreach:suppression:create',
+  'outreach:campaign:read', 'outreach:campaign:create', 'outreach:campaign:update',
+  'outreach:template:read', 'outreach:template:create', 'outreach:template:update',
+  'outreach:analytics:read', 'outreach:relationship:read',
+  'outreach:approval:read', 'outreach:delivery:read',
   'backlink:read', 'backlink:register', 'backlink:check',
   'jobs:read', 'jobs:manage',
   'outbox:read', 'outbox:enqueue',
@@ -44,6 +52,11 @@ const REVIEWER = [
   'discovery:read', 'discovery:review', 'aeo:read',
   'opportunity:read', 'opportunity:approve', 'opportunity:reject', 'opportunity:scores:read',
   'outreach:read', 'outreach:approve', 'outreach:reject',
+  'outreach:contact:read', 'outreach:suppression:read',
+  'outreach:campaign:read', 'outreach:template:read', 'outreach:template:approve',
+  'outreach:analytics:read', 'outreach:relationship:read',
+  'outreach:approval:read', 'outreach:delivery:read',
+  'outreach:invalidate',
   'backlink:read', 'jobs:read', 'outbox:read',
 ];
 

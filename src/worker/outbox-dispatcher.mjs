@@ -15,9 +15,8 @@ export function createOutboxDispatcher({
   handlers = {}, leaseMs = config.jobLeaseMs ?? 60_000,
 } = {}) {
   const registry = new Map();
-  // No external provider may run in PHASE 05, even if credentials or a
-  // leftover feature flag are present. Enable this only in the integration
-  // phase after its contract and acceptance gates are approved.
+  // BRIGHT AI publication integration stays disabled until its dedicated
+  // phase is approved. P09 outreach has its own explicit provider/flag gate.
   const externalIntegrationsEnabled = false;
 
   function normalizeHandler(definition) {
@@ -60,10 +59,16 @@ export function createOutboxDispatcher({
       },
     },
     'outreach.email.send': {
-      // Email sending stays disabled in PHASE 05: no message is ever claimed.
-      enabled: () => false,
-      async handle() {
-        throw new PermanentJobError('outreach sending is disabled in PHASE 05', { code: 'BLOCKED' });
+      // P09 governed delivery: enabled only when a sender adapter is wired,
+      // matches the configured provider, and AUTOPILOT_OUTREACH_SENDING_ENABLED
+      // is true. The handler re-validates approval, suppression and limits
+      // inside the outbox transaction before any provider call.
+      enabled: () => Boolean(platform.outreachSenderEnabled?.()),
+      async handle(event, ctx) {
+        if (typeof ctx.outreach?.dispatchOutboxSend !== 'function') {
+          throw new PermanentJobError('outreach service is unavailable', { code: 'OUTREACH_UNAVAILABLE' });
+        }
+        return ctx.outreach.dispatchOutboxSend(event, { actor: event.actor || 'outbox-worker' });
       },
     },
   };
