@@ -20,13 +20,26 @@ const OPERATOR = [
   'sources:read', 'sources:register', 'providers:read', 'providers:manage',
   'analytics:read', 'analytics:import', 'discovery:read', 'discovery:create',
   'aeo:read', 'aeo:create',
+  // P08 content intelligence: operators draft briefs, generate, validate and
+  // request evidence; they cannot approve claims, briefs or publications.
+  'content_brief:read', 'content_brief:create', 'content_brief:submit_review',
+  'claim:read', 'claim:create', 'claim:request_evidence',
+  'editorial:validate', 'editorial:read',
+  'article:generate_from_brief',
+  'article_approval:read',
 ];
 
 const REVIEWER = [
   'tenant:read',
   'research:read', 'research:approve_statistic', 'research:reject_statistic',
-  'article:approve_publication',
+  'article:approve_publication', 'article:reject_publication',
   'evidence:read', 'evidence:review',
+  // P08: reviewers approve briefs/claims and run validation, never publish
+  // without a passing validation bound to the exact content snapshot.
+  'content_brief:read', 'content_brief:review',
+  'claim:read', 'claim:review',
+  'editorial:validate', 'editorial:read',
+  'article_approval:read',
   'sources:read', 'sources:review', 'providers:read', 'analytics:read',
   'discovery:read', 'discovery:review', 'aeo:read',
   'opportunity:read', 'opportunity:approve', 'opportunity:reject', 'opportunity:scores:read',

@@ -20,6 +20,10 @@ export const TENANT_TABLES = [
   'analytics_import_batches', 'analytics_metrics', 'discovery_providers',
   'discovery_candidates', 'aeo_observations', 'phase06_evidence',
   'opportunity_score_runs', 'opportunity_score_factors', 'opportunity_score_vetoes',
+  // P08 content intelligence, claim maps, validation and editorial approvals.
+  'research_content_briefs', 'research_article_claims',
+  'research_editorial_validation_runs', 'research_article_approvals',
+  'research_article_approval_invalidations',
 ];
 // P05 platform-level tables (not tenant-owned): worker heartbeats and hashed
 // rate-limit buckets. They carry no tenant data or personal identifiers.
@@ -51,6 +55,9 @@ const UNIQUE = {
   discovery_candidates: [['tenant_id', 'dedupe_key']],
   phase06_evidence: [['tenant_id', 'evidence_id']],
   opportunity_score_runs: [['tenant_id', 'opportunity_id', 'model_version', 'input_fingerprint']],
+  research_article_claims: [['tenant_id', 'article_id', 'article_version', 'claim_key']],
+  research_article_approvals: [['tenant_id', 'article_id', 'article_version', 'snapshot_sha256', 'decision']],
+  research_article_approval_invalidations: [['tenant_id', 'approval_id']],
 };
 
 const FK = {
@@ -64,7 +71,24 @@ const FK = {
     ['source_id', 'research_sources', false],
   ],
   research_statistic_revisions: [['statistic_id', 'research_statistics', false]],
-  research_articles: [['topic_id', 'research_topics', false]],
+  research_articles: [
+    ['topic_id', 'research_topics', false],
+    ['brief_id', 'research_content_briefs', true],
+  ],
+  research_content_briefs: [['topic_id', 'research_topics', false]],
+  research_article_claims: [
+    ['article_id', 'research_articles', false],
+    ['statistic_id', 'research_statistics', true],
+  ],
+  research_editorial_validation_runs: [['article_id', 'research_articles', false]],
+  research_article_approvals: [
+    ['article_id', 'research_articles', false],
+    ['validation_run_id', 'research_editorial_validation_runs', true],
+  ],
+  research_article_approval_invalidations: [
+    ['approval_id', 'research_article_approvals', false],
+    ['article_id', 'research_articles', false],
+  ],
   research_article_statistics: [
     ['article_id', 'research_articles', false],
     ['statistic_id', 'research_statistics', false],
@@ -91,6 +115,8 @@ const APPEND_ONLY = new Set([
   'research_verification_logs', 'audit_logs', 'backlink_checks',
   'evidence_records', 'outbox_event_history',
   'phase06_evidence', 'opportunity_score_runs', 'opportunity_score_factors', 'opportunity_score_vetoes',
+  'research_editorial_validation_runs', 'research_article_approvals',
+  'research_article_approval_invalidations',
 ]);
 
 export function isAppendOnly(table) { return APPEND_ONLY.has(table); }

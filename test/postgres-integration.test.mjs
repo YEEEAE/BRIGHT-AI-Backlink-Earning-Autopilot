@@ -18,6 +18,7 @@ import { createScheduler } from '../src/worker/scheduler.mjs';
 import { createRateLimiter } from '../src/core/rate-limit.mjs';
 import {
   testEngine, seedTopicAndSource, approvedStatistic, fakeFetch, SOURCE_TEXT,
+  governedArticle, governedDraft, approveGovernedArticle, briefInput,
 } from './helpers.mjs';
 
 const PG_URL = process.env.AUTOPILOT_TEST_DATABASE_URL || null;
@@ -348,7 +349,9 @@ test('PG-09 evidence: persists contract fields across a new adapter, MISSING nev
 test('PG-10 outbox: article publish + outbox commit atomically; failure rolls the publish back', { skip }, async (t) => {
   const ctx = await pgEngine(t);
   const { topic } = await approvedStatistic(ctx);
-  const article = await ctx.articles.generateArticle(topic.id, { actor: 'op' });
+  const draft = await governedDraft(ctx, topic.id);
+  await approveGovernedArticle(ctx, draft.article.id);
+  const article = await ctx.repos.articles.byId(draft.article.id);
   const key = `article_publish:${article.id}:v${article.article_version}`;
   const publishEvent = {
     event_type: 'brightai.research_article.publish',
@@ -359,7 +362,7 @@ test('PG-10 outbox: article publish + outbox commit atomically; failure rolls th
     actor: 'reviewer-1',
   };
   await assert.rejects(() => ctx.transaction(async (tx) => {
-    await tx.articles.publishArticle(article.id, { actor: 'reviewer-1' });
+    await tx.articles.publishArticle(article.id, { actor: 'reviewer-1', role: 'reviewer' });
     await tx.outbox.enqueue(publishEvent);
     throw new Error('simulated outbox failure');
   }), /simulated outbox failure/);
@@ -367,7 +370,7 @@ test('PG-10 outbox: article publish + outbox commit atomically; failure rolls th
   assert.equal((await ctx.outbox.list()).length, 0);
 
   const committed = await ctx.transaction(async (tx) => {
-    const published = await tx.articles.publishArticle(article.id, { actor: 'reviewer-1' });
+    const published = await tx.articles.publishArticle(article.id, { actor: 'reviewer-1', role: 'reviewer' });
     const { event } = await tx.outbox.enqueue(publishEvent);
     return { published, event };
   });
@@ -472,6 +475,12 @@ test('PG-12 API: actor API key auth on PostgreSQL, tenant binding, RBAC and revo
     headers: ctx.auth.operator, body: { to: 'qualified' },
   });
   assert.equal(qualified.json.status, 'qualified');
+  const factors = Object.fromEntries(['topical_relevance','publisher_trustworthiness','real_audience','editorial_quality','placement_context','target_page_relevance'].map((key) => [key, {
+    evidence_class:'OPERATOR_ESTIMATE', raw_value:80, normalized_value:80,
+    captured_at:new Date().toISOString(), explanation:'synthetic PG integration estimate',
+  }]));
+  const scored = await ctx.opportunities.scoring.score(created.json.id, { factors }, { actor: 'operator-1' });
+  assert.ok(scored.review_eligible, JSON.stringify(scored.missing_requirements || scored));
   await assert.rejects(() => router.handle({
     method: 'POST', path: `/api/opportunities/${created.json.id}/transition`,
     headers: ctx.auth.operator, body: { to: 'approved' },
@@ -792,4 +801,249 @@ test('PG-26 concurrent candidate promotion cannot create duplicate opportunities
   ]);
   assert.equal([first,second].filter((result) => result.promoted).length, 1);
   assert.equal(await ctx.store.count('opportunities', { where:[['target_page_url','eq',candidate.candidate.source_url]] }), 1);
+});
+
+// ---------------------------------------------------------------------------
+// P08 content intelligence, claim maps, validation and editorial approvals
+// ---------------------------------------------------------------------------
+
+test('PG-27 P08 tables have FORCE RLS and append-only grants for the app role', { skip }, async (t) => {
+  const ctx = await pgEngine(t);
+  const pool = ctx.platform.adapter.pool;
+  const tables = [
+    'research_content_briefs', 'research_article_claims',
+    'research_editorial_validation_runs', 'research_article_approvals',
+    'research_article_approval_invalidations',
+  ];
+  const server = await PG_URL;
+  assert.ok(server);
+  const rls = await pool.query(`
+    SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relname = ANY($1::text[])
+    ORDER BY c.relname`, [tables]);
+  assert.equal(rls.rows.length, tables.length);
+  for (const row of rls.rows) {
+    assert.equal(row.relrowsecurity, true, `${row.relname} RLS`);
+    assert.equal(row.relforcerowsecurity, true, `${row.relname} FORCE RLS`);
+  }
+  const grants = await pool.query(`
+    SELECT
+      has_table_privilege(current_user, 'research_editorial_validation_runs', 'UPDATE') AS v_update,
+      has_table_privilege(current_user, 'research_editorial_validation_runs', 'DELETE') AS v_delete,
+      has_table_privilege(current_user, 'research_article_approvals', 'UPDATE') AS a_update,
+      has_table_privilege(current_user, 'research_article_approvals', 'DELETE') AS a_delete,
+      has_table_privilege(current_user, 'research_article_approval_invalidations', 'UPDATE') AS i_update,
+      has_table_privilege(current_user, 'research_article_approval_invalidations', 'DELETE') AS i_delete,
+      has_table_privilege(current_user, 'research_article_approvals', 'INSERT') AS a_insert,
+      has_table_privilege(current_user, 'research_article_claims', 'UPDATE') AS c_update`);
+  assert.equal(grants.rows[0].v_update, false);
+  assert.equal(grants.rows[0].v_delete, false);
+  assert.equal(grants.rows[0].a_update, false);
+  assert.equal(grants.rows[0].a_delete, false);
+  assert.equal(grants.rows[0].i_update, false);
+  assert.equal(grants.rows[0].i_delete, false);
+  assert.equal(grants.rows[0].a_insert, true);
+  assert.equal(grants.rows[0].c_update, true);
+
+  // Missing tenant context exposes no rows from any P08 table.
+  for (const table of tables) {
+    const raw = await pool.query(`SELECT count(*)::int AS n FROM ${table}`);
+    assert.equal(raw.rows[0].n, 0, `${table} leaks rows without tenant context`);
+  }
+});
+
+test('PG-28 P08 governed flow persists across adapters, stays tenant-isolated and blocks cross-tenant references', { skip }, async (t) => {
+  const writer = await pgEngine(t, { name: 'P08 Writer' });
+  const { topic } = await approvedStatistic(writer);
+  const draft = await governedDraft(writer, topic.id);
+  const articleId = draft.article.id;
+  await approveGovernedArticle(writer, articleId);
+  const published = await writer.articles.publishArticle(articleId, { actor: 'reviewer-1', role: 'reviewer' });
+  assert.equal(published.publication_status, 'published');
+
+  // Fresh adapter simulates an application restart: claims/validation/approval persist.
+  const readerPlatform = manualPlatform(t);
+  const reader = await readerPlatform.tenant(writer.tenant.id);
+  const brief = await reader.briefs.byId(draft.brief.id);
+  assert.equal(brief.status, 'approved');
+  assert.equal(brief.reviewed_by, 'reviewer-1');
+  const claims = await reader.claims.claimsOfArticle(articleId);
+  assert.equal(claims.length, 1);
+  assert.equal(claims[0].verification_status, 'APPROVED');
+  const current = await reader.approvals.currentApproval(articleId);
+  assert.ok(current.active_approval);
+  assert.equal(current.active_approval.decision, 'APPROVED');
+  assert.equal(current.active_approval.reviewer_role, 'reviewer');
+  const approvalRows = await reader.approvals.listApprovals(articleId);
+  assert.equal(approvalRows.data.length, 1);
+  assert.equal(approvalRows.data[0].invalidated, false);
+  const runs = await reader.validation.history(articleId);
+  assert.ok(runs.data.length >= 1);
+  assert.ok(runs.data.some((row) => row.decision === 'pass'));
+
+  // Another tenant cannot see briefs, claims, runs or approvals.
+  const otherPlatform = manualPlatform(t);
+  const otherTenant = await otherPlatform.createTenant({ name: 'P08 Other', slug: `pg-p08-other-${tag()}` });
+  const other = await otherPlatform.tenant(otherTenant.id);
+  assert.equal(await other.store.get('research_content_briefs', brief.id), null);
+  assert.equal(await other.store.get('research_article_claims', claims[0].id), null);
+  assert.equal(await other.store.get('research_article_approvals', current.active_approval.id), null);
+  assert.equal((await other.store.select('research_article_claims', {
+    where: [['article_id', 'eq', articleId]],
+  })).length, 0);
+  assert.equal((await other.store.select('research_editorial_validation_runs', {
+    where: [['article_id', 'eq', articleId]],
+  })).length, 0);
+  assert.equal((await other.store.select('research_article_approvals', {
+    where: [['article_id', 'eq', articleId]],
+  })).length, 0);
+
+  // Composite (id, tenant_id) FKs refuse cross-tenant claims and approvals.
+  await assert.rejects(() => other.store.insert('research_article_claims', {
+    article_id: articleId, article_version: 1, claim_key: 'cross-tenant', claim_text: 'cross tenant',
+    claim_type: 'qualitative', evidence_class: 'MISSING', verification_status: 'DRAFT',
+  }), /foreign key violation|belongs to another tenant/);
+  await assert.rejects(() => other.store.insert('research_article_approvals', {
+    article_id: articleId, article_version: 1,
+    content_sha256: 'a'.repeat(64), seo_sha256: 'b'.repeat(64),
+    claim_map_hash: 'c'.repeat(64), snapshot_sha256: 'd'.repeat(64),
+    claim_count: 0, validation_report_hash: 'e'.repeat(64),
+    decision: 'REJECTED', reviewer: 'reviewer-1', reviewer_role: 'reviewer',
+  }), /foreign key violation|belongs to another tenant/);
+
+  // Append-only approval/validation rows refuse UPDATE/DELETE for the app role.
+  const client = await writer.platform.adapter.pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query("SELECT set_config('app.tenant_id', $1, true)", [writer.tenant.id]);
+    const attempts = [
+      ['UPDATE research_article_approvals SET decision = $1 WHERE tenant_id = $2', ['REJECTED', writer.tenant.id]],
+      ['DELETE FROM research_article_approvals WHERE tenant_id = $1', [writer.tenant.id]],
+      ['UPDATE research_editorial_validation_runs SET decision = $1 WHERE tenant_id = $2', ['fail', writer.tenant.id]],
+      ['DELETE FROM research_editorial_validation_runs WHERE tenant_id = $1', [writer.tenant.id]],
+      ['UPDATE research_article_approval_invalidations SET reason = $1 WHERE tenant_id = $2', ['x', writer.tenant.id]],
+    ];
+    for (const [sql, params] of attempts) {
+      await client.query('SAVEPOINT sp');
+      await assert.rejects(() => client.query(sql, params), (e) => e.code === '42501', sql);
+      await client.query('ROLLBACK TO SAVEPOINT sp');
+    }
+  } finally {
+    try { await client.query('ROLLBACK'); } catch { /* already aborted */ }
+    client.release();
+  }
+});
+
+test('PG-29 P08 approvals are concurrent-idempotent, bound to snapshot, invalidated on regeneration and rollback-safe', { skip }, async (t) => {
+  const ctx = await pgEngine(t);
+  const { topic } = await approvedStatistic(ctx);
+  const draft = await governedDraft(ctx, topic.id);
+  const articleId = draft.article.id;
+  for (const claim of await ctx.claims.claimsOfArticle(articleId)) {
+    await ctx.claims.review(articleId, claim.id, { decision: 'approve', actor: 'reviewer-1', role: 'reviewer', note: 'pg' });
+  }
+  const run = await ctx.validation.validate(articleId, { actor: 'operator-1' });
+  assert.equal(run.decision, 'pass', JSON.stringify(run.report.failed_checks));
+
+  const ctx2 = await ctx.platform.tenant(ctx.tenant.id);
+  const [first, second] = await Promise.all([
+    ctx.approvals.decide(articleId, { decision: 'APPROVED', actor: 'reviewer-1', role: 'reviewer', notes: 'pg approval' }),
+    ctx2.approvals.decide(articleId, { decision: 'APPROVED', actor: 'reviewer-1', role: 'reviewer', notes: 'pg approval' }),
+  ]);
+  assert.equal(first.id, second.id);
+  assert.equal([first, second].filter((row) => !row.deduplicated).length, 1);
+  assert.equal(await ctx.store.count('research_article_approvals', { where: [['article_id', 'eq', articleId]] }), 1);
+
+  // Publish + approval invalidation survive on PostgreSQL.
+  const published = await ctx.articles.publishArticle(articleId, { actor: 'reviewer-1', role: 'reviewer' });
+  assert.equal(published.publication_status, 'published');
+  const regenerated = await ctx.generation.generateFromBrief(draft.brief.id, { actor: 'operator-1' });
+  assert.equal(regenerated.article.article_version, 2);
+  const history = await ctx.approvals.listApprovals(articleId);
+  const prior = history.data.find((row) => row.id === first.id);
+  assert.equal(prior.invalidated, true);
+  const invalidationCount = await ctx.store.count('research_article_approval_invalidations', {
+    where: [['approval_id', 'eq', first.id]],
+  });
+  assert.equal(invalidationCount, 1);
+
+  // Publishing the new version without a fresh approval is refused.
+  await assert.rejects(() => ctx.articles.publishArticle(articleId, { actor: 'reviewer-1', role: 'reviewer' }),
+    /not APPROVED|publish refused/);
+
+  // Rollback removes brief creation and validation run atomically.
+  const briefCountBefore = await ctx.store.count('research_content_briefs');
+  const runCountBefore = await ctx.store.count('research_editorial_validation_runs');
+  await assert.rejects(() => ctx.transaction(async (tx) => {
+    await tx.briefs.create(briefInput(topic.id, {
+      proposed_canonical: `https://example.com/research/rollback-${tag()}/`,
+    }), { actor: 'operator-1', role: 'operator' });
+    await tx.validation.validate(articleId, { actor: 'operator-1', role: 'operator' });
+    throw new Error('simulated P08 rollback');
+  }), /simulated P08 rollback/);
+  assert.equal(await ctx.store.count('research_content_briefs'), briefCountBefore);
+  assert.equal(await ctx.store.count('research_editorial_validation_runs'), runCountBefore);
+
+  // Legacy article (no brief/claims) remains blocked and is not retroactively approved.
+  const legacy = await ctx.articles.generateArticle(topic.id, { actor: 'operator-1', slug: 'pg-legacy-p08' });
+  await assert.rejects(() => ctx.articles.publishArticle(legacy.id, { actor: 'reviewer-1', role: 'reviewer' }),
+    /no claim map|editorial approval required/);
+  assert.equal((await ctx.repos.articles.byId(legacy.id)).publication_status, 'draft');
+
+  // Approved-article set used by sitemap contains publishable governed articles.
+  const approvedIds = await ctx.approvals.approvedArticleIds();
+  assert.equal(approvedIds.has(legacy.id), false);
+});
+
+test('PG-30 P08 database CHECK constraints reject unapproved MISSING evidence and APPROVED without validation run', { skip }, async (t) => {
+  const ctx = await pgEngine(t);
+  const { topic, statistic } = await approvedStatistic(ctx);
+  const draft = await governedDraft(ctx, topic.id);
+  const articleId = draft.article.id;
+  const client = await ctx.platform.adapter.pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query("SELECT set_config('app.tenant_id', $1, true)", [ctx.tenant.id]);
+    await client.query('SAVEPOINT sp');
+    await assert.rejects(() => client.query(
+      `INSERT INTO research_article_claims
+        (tenant_id, article_id, article_version, claim_key, claim_text, claim_type,
+         statistic_id, evidence_class, verification_status, reviewer, reviewed_at)
+       VALUES ($1, $2, 1, 'bad-missing', 'x', 'qualitative', NULL, 'MISSING', 'APPROVED', 'reviewer-1', now())`,
+      [ctx.tenant.id, articleId],
+    ), (e) => e.code === '23514');
+    await client.query('ROLLBACK TO SAVEPOINT sp');
+
+    await assert.rejects(() => client.query(
+      `INSERT INTO research_article_approvals
+        (tenant_id, article_id, article_version, content_sha256, seo_sha256, claim_map_hash,
+         snapshot_sha256, claim_count, validation_run_id, validation_report_hash, decision, reviewer)
+       VALUES ($1, $2, 1, $3, $3, $3, $3, 0, NULL, $3, 'APPROVED', 'reviewer-1')`,
+      [ctx.tenant.id, articleId, 'a'.repeat(64)],
+    ), (e) => e.code === '23514');
+    await client.query('ROLLBACK TO SAVEPOINT sp');
+
+    await assert.rejects(() => client.query(
+      `INSERT INTO research_article_claims
+        (tenant_id, article_id, article_version, claim_key, claim_text, claim_type,
+         statistic_id, evidence_class, verification_status, provenance)
+       VALUES ($1, $2, 1, 'bad-provider', 'x', 'qualitative', NULL, 'PROVIDER_METRIC', 'NEEDS_REVIEW', '{}'::jsonb)`,
+      [ctx.tenant.id, articleId],
+    ), (e) => e.code === '23514');
+    await client.query('ROLLBACK TO SAVEPOINT sp');
+
+    // Quantitative claim without a statistic is a database-level check.
+    await assert.rejects(() => client.query(
+      `INSERT INTO research_article_claims
+        (tenant_id, article_id, article_version, claim_key, claim_text, claim_type,
+         statistic_id, evidence_class, verification_status)
+       VALUES ($1, $2, 1, 'bad-quant', 'x', 'quantitative', NULL, 'FACT_VERIFIED', 'DRAFT')`,
+      [ctx.tenant.id, articleId],
+    ), (e) => e.code === '23514');
+  } finally {
+    try { await client.query('ROLLBACK'); } catch { /* already aborted */ }
+    client.release();
+  }
+  assert.ok(statistic.id);
 });

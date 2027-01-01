@@ -30,6 +30,11 @@ import { createBrightAiClient } from './modules/brightai-client.mjs';
 import { createJobHandlers } from './worker/handlers.mjs';
 import { createReadiness } from './worker/readiness.mjs';
 import { createPhase06Services } from './discovery/phase06.mjs';
+import { createBriefService } from './content/briefs.mjs';
+import { createClaimService } from './content/claims.mjs';
+import { createValidationService } from './content/validation.mjs';
+import { createApprovalService } from './content/approval.mjs';
+import { createContentGenerationService } from './content/generation.mjs';
 
 function defaultAdapter(config, now) {
   if (config.databaseUrl) {
@@ -90,7 +95,14 @@ export function createPlatform({
       repos, config, provider: provider ?? createAiProvider({ config, fetchImpl }),
     });
     const verification = createVerificationService({ repos, fetcher });
-    const articles = createArticleService({ repos, config });
+    const articles = createArticleService({ repos, config, now, audit });
+    const briefs = createBriefService({ store: scoped, repos, config, now, log: audit });
+    const claims = createClaimService({ store: scoped, repos, now, log: audit });
+    const validation = createValidationService({ store: scoped, repos, config, now, log: audit });
+    const approvals = createApprovalService({ store: scoped, repos, now, log: audit });
+    const generation = createContentGenerationService({
+      store: scoped, repos, config, now, log: audit, claimService: claims,
+    });
     const jobs = createJobService({ repos, config, now });
     const refresh = createRefreshService({ repos, fetcher, verification });
     const opportunities = createOpportunityService({ store: scoped, audit });
@@ -137,7 +149,8 @@ export function createPlatform({
 
     const ctx = {
       tenant: tenantRow, store: scoped, repos, discovery, extraction, verification,
-      articles, jobs, refresh, opportunities, outreach, monitoring, outbox,
+      articles, briefs, claims, validation, approvals, generation,
+      jobs, refresh, opportunities, outreach, monitoring, outbox,
       ...phase06,
       jobHandlers, health, audit, fetcher, brightAi, platform,
       async transaction(fn) {

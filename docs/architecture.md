@@ -156,3 +156,44 @@ Production path (not deployed here): decide hosting, provision roles out of
 band, apply migrations to a dedicated database with the migrator role, set
 `AUTOPILOT_DATABASE_URL` to the app role, and run a worker draining
 `research_jobs` and `outbox_events`.
+
+## Content intelligence and editorial governance (PHASE 08, implemented — CI blocked)
+
+`src/content/` implements tenant-scoped content briefs (`briefs.mjs`), durable
+version-bound claim maps (`claims.mjs`), deterministic editorial validation
+(`validation.mjs`, `editorial-validator/1.0.0`), append-only version/hash-bound
+editorial approvals with invalidation history (`approval.mjs`), brief-driven
+non-publishing generation (`generation.mjs`) and service-layer actor-role
+resolution (`authority.mjs`). Migration `0010_content_intelligence.sql` adds
+`research_content_briefs`, `research_article_claims`,
+`research_editorial_validation_runs`, `research_article_approvals`,
+`research_article_approval_invalidations` and `research_articles.brief_id`,
+with composite `(id, tenant_id)` FKs, CHECK constraints, RLS + FORCE RLS and
+append-only privilege blocks for validation/approval/invalidation tables.
+
+Approval binding uses SHA-256 hashes over `content_html`, canonical JSON SEO,
+sorted claim map snapshot and a composite article snapshot
+(`article_id`, `article_version`, title, description, canonical, language,
+content/seo/claim hashes). Validation runs, approvals and approval
+invalidations are append-only in both the in-memory store and PostgreSQL.
+Content changes (brief-driven or legacy regeneration) record append-only
+invalidation rows; claims remain version-bound historical rows.
+
+Publishing (`src/research/articles.mjs#publishArticle`) is gated in the service
+layer, independent of the HTTP route: reviewer RBAC, a current claim map with
+all mandatory claims `APPROVED`, all cited statistics still
+`APPROVED_FOR_PUBLICATION`, a passing validation run matching the exact current
+snapshot and an active non-invalidated approval bound to that snapshot and
+validation report. Legacy articles without a brief/claim map cannot publish and
+are not retroactively approved. Routes under `/api/content/...` expose briefs,
+generation, claims review, validation, approval and approval history with
+operator/reviewer separation.
+
+Article pipeline fixes: original citation numbering preserved in methodology
+after filtering; no arbitrary last-link fallback in `productLinksFor()`; safe
+URL policies and escaping; script-safe JSON-LD serialization; Dataset
+measurements limited to approved statistics; sitemap entries gated to published
+articles with an active approval. See `PHASE-08-ARCHITECTURE.md`,
+`PHASE-08-CONTENT-BRIEFS.md`, `PHASE-08-CLAIM-MAP.md`,
+`PHASE-08-EDITORIAL-GOVERNANCE.md`, `PHASE-08-TEST-RESULTS.md` and
+`PHASE-08-CLOSURE.md`.

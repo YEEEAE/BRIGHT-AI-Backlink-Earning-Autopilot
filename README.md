@@ -22,14 +22,15 @@ dependency on BRIGHT AI internal paths or code: integration with BRIGHT AI
 | **Transactional outbox** | Idempotent events enqueued in the same transaction as the originating write, lease claiming/renewal, exponential backoff retry, dead-letter, append-only history. External providers remain disabled in PHASE 05 even if credentials or a flag are present. |
 | **Evidence contract** | `evidence_records` persists `evidence/1.0.0` fields with integrity digest re-verified on read; `MISSING` is explicit and never becomes zero. |
 | **Discovery & data intelligence (P06)** | Trusted sources start pending/disabled; provider-separated GSC/GA4/Bing CSV imports retain preview/errors/provenance; discovery providers default disabled; candidates require evidence and human review; AEO observations distinguish mentions, citations and unavailable results. No external APIs are connected. |
+| **Content intelligence & editorial governance (P08 implemented, CI blocked)** | Tenant-scoped content briefs with reviewer approval; durable per-version claim maps tied to approved statistics/evidence (MISSING/MODEL_INFERENCE never approved; provider metrics require provenance; estimates stay labeled); brief-driven non-publishing generation with explicit evidence gaps; deterministic editorial validation (`editorial-validator/1.0.0`) with append-only runs; append-only version/hash-bound reviewer approval; content changes invalidate prior approval; service-layer publish gate checks reviewer role, claim map, validation snapshot and active approval. Migration `0010`. See `docs/PHASE-08-*.md`. P08 is not `ACCEPTED`; official CI is blocked by GitHub billing. |
 
 ## Requirements
 
 - Node.js ≥ 22. Runtime dependency: `pg` only (no ORM).
 - PostgreSQL when `AUTOPILOT_DATABASE_URL` is set (application role: non-owner,
   `NOBYPASSRLS`). Without it, the in-memory test adapter is used (not durable).
-- Migrations live in `migrations/0001`–`0009`; role setup is
-  `scripts/db/roles.sql`. P06 schema migrations are `0006`–`0008`; P07 scoring history is `0009`.
+- Migrations live in `migrations/0001`–`0010`; role setup is
+  `scripts/db/roles.sql`. P06 schema migrations are `0006`–`0008`; P07 scoring history is `0009`; P08 content briefs/claims/validation/approvals is `0010`.
 
 ## Run locally
 
@@ -60,6 +61,10 @@ AUTOPILOT_TEST_DATABASE_URL=postgresql://autopilot_app@localhost:5432/brightai_p
 require a tenant-bound **actor API key** (issued once via the provisioning
 routes) and `X-Tenant-Id` must match that identity's tenant; each route checks
 an RBAC permission (e.g. operators verify/ingest, reviewers approve/publish).
+Publication is additionally gated in the service layer: reviewer role, current
+version/hash-bound editorial approval, approved mandatory claims, approved
+cited statistics and a passing validation run for the exact content snapshot
+are all required.
 
 ```
 POST /api/tenants                              create tenant (platform admin)
@@ -70,8 +75,20 @@ POST /api/tenants/:id/actors/:actorId/keys     issue API key (returned once)
 POST /api/tenants/:id/actors/:actorId/keys/:keyId/revoke
 GET  /api/research/health                      tenant health + integration flags
 POST /api/research/topics | registry | sources | ingest | verify | approve | reject
-POST /api/research/generate-article | publish-article   (publish-article accepts push_to_bright_ai)
+POST /api/research/generate-article | publish-article   (publish-article accepts push_to_bright_ai; governed publish gate applies)
 GET  /api/research/statistics
+
+# P08 content intelligence & editorial governance (tenant actor RBAC)
+POST /api/content/briefs                       create brief (operator)
+GET  /api/content/briefs | /api/content/briefs/:id
+POST /api/content/briefs/:id/transition        submit_review (operator) / approved|rejected (reviewer)
+POST /api/content/briefs/:id/generate          generate governed draft from an approved brief (operator)
+GET  /api/content/articles/:id/claims
+POST /api/content/articles/:id/claims/:claimId/review   approve|reject (reviewer) / request_evidence (operator)
+POST /api/content/articles/:id/validate        deterministic editorial validation (append-only run)
+GET  /api/content/articles/:id/validations | .../validations/latest
+POST /api/content/articles/:id/approval        APPROVED|REJECTED (reviewer; version/hash-bound)
+GET  /api/content/articles/:id/approval/current | .../approvals
 POST /api/evidence | GET /api/evidence | GET /api/evidence?related_type=…&related_id=…
 POST /api/opportunities                        create (starts INSUFFICIENT_DATA until evidence is scored)
 GET  /api/opportunities?status=approved

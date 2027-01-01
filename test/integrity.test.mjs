@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
-import { testEngine, seedTopicAndSource, approvedStatistic } from './helpers.mjs';
+import { testEngine, seedTopicAndSource, approvedStatistic, governedArticle, governedDraft, approveGovernedArticle } from './helpers.mjs';
 import { validateStatistic } from '../src/core/schema.mjs';
 
 test('statistic without source fails validation and FK', async () => {
@@ -43,18 +43,18 @@ test('rejected statistic never appears in a generated article', async () => {
 test('publish re-checks approval: stale cited statistic blocks publish', async () => {
   const engine = await testEngine();
   const { topic, statistic } = await approvedStatistic(engine);
-  const article = await engine.articles.generateArticle(topic.id, { actor: 'op' });
+  const draft = await governedDraft(engine, topic.id);
+  await approveGovernedArticle(engine, draft.article.id);
   await engine.verification.transition(
     await engine.repos.statistics.byId(statistic.id), 'STALE', 'op', 'test');
-  await assert.rejects(engine.articles.publishArticle(article.id, { actor: 'op' }),
+  await assert.rejects(engine.articles.publishArticle(draft.article.id, { actor: 'reviewer-1' }),
     /not approved; publish refused/);
 });
 
 test('every published metric traces to evidence and a source', async () => {
   const engine = await testEngine();
   const { topic } = await approvedStatistic(engine);
-  const article = await engine.articles.generateArticle(topic.id, { actor: 'op' });
-  await engine.articles.publishArticle(article.id, { actor: 'op' });
+  const { article } = await governedArticle(engine, topic.id);
   for (const link of await engine.repos.articles.statisticsOf(article.id)) {
     const s = await engine.repos.statistics.byId(link.statistic_id);
     assert.ok(await engine.repos.sources.byId(s.source_id));
@@ -105,4 +105,12 @@ test('migrations encode the hard constraints', () => {
   assert.match(sql, /CREATE TABLE outbox_event_history/);
   assert.match(sql, /REVOKE UPDATE, DELETE ON evidence_records/);
   assert.match(sql, /REVOKE UPDATE, DELETE ON outbox_event_history/);
+  // P08 additions: briefs, durable claims, append-only validation/approvals.
+  assert.match(sql, /CREATE TABLE research_content_briefs/);
+  assert.match(sql, /CREATE TABLE research_article_claims/);
+  assert.match(sql, /CREATE TABLE research_editorial_validation_runs/);
+  assert.match(sql, /CREATE TABLE research_article_approvals/);
+  assert.match(sql, /CREATE TABLE research_article_approval_invalidations/);
+  assert.match(sql, /REVOKE UPDATE, DELETE ON research_article_approvals/);
+  assert.match(sql, /ADD CONSTRAINT research_articles_brief_fk/);
 });

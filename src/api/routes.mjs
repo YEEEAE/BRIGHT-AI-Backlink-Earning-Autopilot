@@ -256,6 +256,115 @@ export function createRouter(platform) {
       throw err.notFound('route');
     }
 
+    // ---- P08 content intelligence: briefs, claim maps, validation, approvals ----
+    if (resource === 'content') {
+      const kind = rest[1];
+      if (kind === 'briefs') {
+        if (method === 'POST' && rest.length === 2) {
+          requirePermission(identity, 'content_brief:create');
+          return { status: 201, json: await ctx.briefs.create(body, { actor, role: identity.role }) };
+        }
+        if (method === 'GET' && rest.length === 2) {
+          requirePermission(identity, 'content_brief:read');
+          return { status: 200, json: await ctx.briefs.list(query) };
+        }
+        const briefId = rest[2];
+        if (method === 'GET' && briefId && rest.length === 3) {
+          requirePermission(identity, 'content_brief:read');
+          return { status: 200, json: await ctx.briefs.byId(briefId) };
+        }
+        if (method === 'POST' && briefId && rest[3] === 'transition' && rest.length === 4) {
+          const decision = body.decision;
+          if (!['submit_review', 'approved', 'rejected'].includes(decision)) {
+            throw err.validation('decision must be submit_review, approved or rejected');
+          }
+          requirePermission(identity,
+            decision === 'submit_review' ? 'content_brief:submit_review' : 'content_brief:review');
+          return {
+            status: 200,
+            json: await ctx.briefs.transition(briefId, {
+              decision, actor, role: identity.role, reason: body.reason ?? null,
+            }),
+          };
+        }
+        if (method === 'POST' && briefId && rest[3] === 'generate' && rest.length === 4) {
+          requirePermission(identity, 'article:generate_from_brief');
+          return {
+            status: 201,
+            json: await ctx.generation.generateFromBrief(briefId, { actor, role: identity.role }),
+          };
+        }
+        throw err.notFound('route');
+      }
+      if (kind === 'articles' && rest.length >= 4) {
+        const articleId = rest[2];
+        const section = rest[3];
+        if (section === 'claims' && rest.length === 4 && method === 'GET') {
+          requirePermission(identity, 'claim:read');
+          return {
+            status: 200,
+            json: await ctx.claims.claimsOfArticle(articleId, {
+              version: query.version ? Number(query.version) : null,
+            }),
+          };
+        }
+        if (section === 'claims' && rest.length === 6 && rest[5] === 'review' && method === 'POST') {
+          const decision = body.decision;
+          if (!['approve', 'reject', 'request_evidence'].includes(decision)) {
+            throw err.validation('decision must be approve, reject or request_evidence');
+          }
+          requirePermission(identity, decision === 'request_evidence' ? 'claim:request_evidence' : 'claim:review');
+          return {
+            status: 200,
+            json: await ctx.claims.review(articleId, rest[4], {
+              decision, actor, role: identity.role, note: body.note ?? null,
+              evidence_id: body.evidence_id ?? null, provider_metric: body.provider_metric ?? null,
+            }),
+          };
+        }
+        if (section === 'validate' && rest.length === 4 && method === 'POST') {
+          requirePermission(identity, 'editorial:validate');
+          return { status: 201, json: await ctx.validation.validate(articleId, { actor, role: identity.role }) };
+        }
+        if (section === 'validations' && rest.length === 4 && method === 'GET') {
+          requirePermission(identity, 'editorial:read');
+          return { status: 200, json: await ctx.validation.history(articleId, query) };
+        }
+        if (section === 'validations' && rest.length === 5 && rest[4] === 'latest' && method === 'GET') {
+          requirePermission(identity, 'editorial:read');
+          const run = await ctx.validation.latest(articleId, {
+            version: query.version ? Number(query.version) : null,
+          });
+          if (!run) throw err.notFound('editorial validation run');
+          return { status: 200, json: run };
+        }
+        if (section === 'approval' && rest.length === 4 && method === 'POST') {
+          const decision = body.decision;
+          if (!['APPROVED', 'REJECTED'].includes(decision)) {
+            throw err.validation('decision must be APPROVED or REJECTED');
+          }
+          requirePermission(identity,
+            decision === 'APPROVED' ? 'article:approve_publication' : 'article:reject_publication');
+          return {
+            status: 201,
+            json: await ctx.approvals.decide(articleId, {
+              decision, actor, role: identity.role, notes: body.notes ?? null,
+            }),
+          };
+        }
+        if (section === 'approval' && rest.length === 5 && rest[4] === 'current' && method === 'GET') {
+          requirePermission(identity, 'article_approval:read');
+          return { status: 200, json: await ctx.approvals.currentApproval(articleId) };
+        }
+        if (section === 'approvals' && rest.length === 4 && method === 'GET') {
+          requirePermission(identity, 'article_approval:read');
+          return { status: 200, json: await ctx.approvals.listApprovals(articleId, query) };
+        }
+        throw err.notFound('route');
+      }
+      throw err.notFound('route');
+    }
+
     // ---- Research discovery / verification / articles ----
     if (resource === 'research') {
       if (method === 'GET' && id === 'health') {
@@ -303,7 +412,7 @@ export function createRouter(platform) {
         // Publish and (optionally) the external publication intent are written
         // in one transaction; no network call is performed here (outbox only).
         return ctx.transaction(async (tx) => {
-          const article = await tx.articles.publishArticle(body.article_id, { actor });
+          const article = await tx.articles.publishArticle(body.article_id, { actor, role: identity.role });
           let brightAi = { attempted: false };
           if (body.push_to_bright_ai) {
             const { event } = await tx.outbox.enqueue({

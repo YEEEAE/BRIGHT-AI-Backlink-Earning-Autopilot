@@ -102,3 +102,68 @@ export async function approvedStatistic(engine) {
   const approved = await engine.verification.approveStatistic(statistic.id, { actor: 'operator-1' });
   return { topic, source, statistic: approved };
 }
+
+// ---- P08 governed content fixtures (synthetic test data only) ----
+export function briefInput(topicId, overrides = {}) {
+  return {
+    topic_id: topicId,
+    title: 'Shadow AI في السعودية: إحصائيات موثقة (اختبار)',
+    primary_subject: 'استخدام الذكاء الاصطناعي الظل في المؤسسات السعودية',
+    search_intent: 'research',
+    intended_audience: 'فرق حوكمة الذكاء الاصطناعي',
+    user_problem: 'الحاجة إلى أرقام موثقة عن استخدام الظل دون اختلاق أرقام',
+    content_format: 'data_report',
+    language: 'ar',
+    geographic_scope: 'Saudi Arabia',
+    target_products: ['risk_engine'],
+    proposed_canonical: 'https://example.com/research/shadow-ai-statistics/',
+    meta_description: 'مرجع اختباري لأرقام Shadow AI الموثقة بالمصادر.',
+    primary_keyword: 'حوكمة الذكاء الاصطناعي',
+    internal_link_candidates: ['/products/test/'],
+    editorial_requirements: ['ربط كل رقم بمصدره'],
+    ...overrides,
+  };
+}
+
+export async function approvedBrief(engine, topicId, overrides = {}) {
+  const brief = await engine.briefs.create(briefInput(topicId, overrides), { actor: 'operator-1' });
+  await engine.briefs.transition(brief.id, { decision: 'submit_review', actor: 'operator-1' });
+  return engine.briefs.transition(brief.id, {
+    decision: 'approved', actor: 'reviewer-1', reason: 'approved for synthetic test',
+  });
+}
+
+export async function governedDraft(engine, topicId, overrides = {}) {
+  const brief = await approvedBrief(engine, topicId, overrides);
+  const generated = await engine.generation.generateFromBrief(brief.id, { actor: 'operator-1' });
+  return { brief, ...generated };
+}
+
+export async function approveGovernedArticle(
+  engine, articleId, { reviewer = 'reviewer-1', operator = 'operator-1' } = {},
+) {
+  const claims = await engine.claims.claimsOfArticle(articleId);
+  for (const claim of claims) {
+    if (claim.verification_status === 'APPROVED') continue;
+    await engine.claims.review(articleId, claim.id, {
+      decision: 'approve', actor: reviewer, role: 'reviewer', note: 'synthetic test approval',
+    });
+  }
+  const validation = await engine.validation.validate(articleId, { actor: operator });
+  const approval = await engine.approvals.decide(articleId, {
+    decision: 'APPROVED', actor: reviewer, role: 'reviewer', notes: 'synthetic editorial approval',
+  });
+  return {
+    claims: await engine.claims.claimsOfArticle(articleId), validation, approval,
+  };
+}
+
+export async function governedArticle(engine, topicId, { publish = true, ...overrides } = {}) {
+  const draft = await governedDraft(engine, topicId, overrides);
+  const review = await approveGovernedArticle(engine, draft.article.id);
+  let article = await engine.repos.articles.byId(draft.article.id);
+  if (publish) {
+    article = await engine.articles.publishArticle(article.id, { actor: 'reviewer-1', role: 'reviewer' });
+  }
+  return { ...draft, article, ...review };
+}

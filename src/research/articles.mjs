@@ -1,48 +1,94 @@
 // Article generation: APPROVED statistics only, every number cited to its
 // original source. Internal links and branding come from tenant config —
 // this product has no hardcoded dependency on any host site's routes.
+// Publication additionally requires a reviewer role, a passing editorial
+// validation for the exact current snapshot and an active version-bound
+// editorial approval (P08 §7) — enforced here at the service layer.
 import { escapeHtml } from '../core/security.mjs';
-import { articleCanonical, buildSeo } from './seo.mjs';
 import { err } from '../core/errors.mjs';
+import { articleCanonical, buildSeo } from './seo.mjs';
+import { assertActorPermission } from '../content/authority.mjs';
+import { computeArticleHashes } from '../content/constants.mjs';
+import {
+  invalidateActiveApprovals, verifyReportIntegrity, sameHashes,
+} from '../content/approval.mjs';
+
+function safeHttps(value) {
+  if (typeof value !== 'string') return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.username || url.password) return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+function safeInternalPath(value) {
+  if (typeof value !== 'string') return null;
+  if (!value.startsWith('/') || value.startsWith('//') || value.includes('..')) return null;
+  if (/[?#]/.test(value) || !/^\/[A-Za-z0-9\-._~/]*$/.test(value)) return null;
+  return value;
+}
 
 // config.internalLinks: [{ keywords: [...], label, path }] supplied per tenant.
+// Only contextually matching links are returned; there is no arbitrary
+// last-link fallback (a non-matching page gets no related links section).
 export function productLinksFor(topic, statistics, internalLinks = []) {
-  const haystack = `${topic.title} ${topic.slug} ${statistics.map((s) => s.metric_name).join(' ')}`.toLowerCase();
-  const links = internalLinks.filter((p) =>
-    (p.keywords || []).some((k) => haystack.includes(String(k).toLowerCase())));
-  return links.length ? links : internalLinks.slice(-1);
+  const haystack = (`${topic.title || ''} ${topic.slug || ''} `
+    + `${statistics.map((s) => s.metric_name || '').join(' ')}`).toLowerCase();
+  const seen = new Set();
+  const links = [];
+  for (const entry of Array.isArray(internalLinks) ? internalLinks : []) {
+    if (!entry || typeof entry !== 'object') continue;
+    const path = safeInternalPath(entry.path);
+    const label = typeof entry.label === 'string' ? entry.label.trim() : '';
+    if (!path || !label || seen.has(path)) continue;
+    const keywords = Array.isArray(entry.keywords) ? entry.keywords : [];
+    if (!keywords.some((k) => haystack.includes(String(k).toLowerCase()))) continue;
+    seen.add(path);
+    links.push({ path, label, keywords });
+  }
+  return links;
 }
 
 function renderArticle({ topic, statistics, sourcesById, productLinks, siteOrigin, brandName }) {
   const rows = statistics.map((s, i) => {
     const source = sourcesById.get(s.source_id);
+    const href = safeHttps(s.source_url) || '#';
     return `<tr><td>${escapeHtml(s.metric_name)}</td>`
       + `<td>${escapeHtml(s.metric_value)} ${escapeHtml(s.metric_unit)}</td>`
       + `<td>${escapeHtml(s.geography || '—')}</td>`
       + `<td>${escapeHtml((s.publication_date || '').slice(0, 4) || '—')}</td>`
       + `<td>${escapeHtml(s.sample_size ?? 'غير مذكور')}</td>`
-      + `<td><a href="${escapeHtml(s.source_url)}" rel="noopener">[${i + 1}] ${escapeHtml(source?.publisher || 'المصدر')}</a></td></tr>`;
+      + `<td><a href="${escapeHtml(href)}" rel="noopener">[${i + 1}] ${escapeHtml(source?.publisher || 'المصدر')}</a></td></tr>`;
   }).join('\n');
 
   const findings = statistics.map((s, i) => {
     const source = sourcesById.get(s.source_id);
+    const href = safeHttps(s.source_url) || '#';
     return `<li><strong>${escapeHtml(s.metric_value)} ${escapeHtml(s.metric_unit)}</strong> — `
       + `${escapeHtml(s.metric_name)}`
       + (s.population ? ` (${escapeHtml(s.population)}${s.geography ? `، ${escapeHtml(s.geography)}` : ''})` : '')
-      + ` <a href="${escapeHtml(s.source_url)}" rel="noopener">[${i + 1}]</a>`
+      + ` <a href="${escapeHtml(href)}" rel="noopener">[${i + 1}]</a>`
       + (source ? ` — ${escapeHtml(source.publisher)}` : '')
       + `</li>`;
   }).join('\n');
 
+  // Preserve the original citation number when filtering statistics that
+  // carry methodology text (defect: filtered index shifted [n] references).
   const methodology = statistics
-    .filter((s) => s.methodology)
-    .map((s, i) => `<li>[${i + 1}] ${escapeHtml(s.methodology)}</li>`).join('\n');
+    .map((s, i) => (s.methodology ? `<li>[${i + 1}] ${escapeHtml(s.methodology)}</li>` : null))
+    .filter(Boolean).join('\n');
 
   const productHtml = productLinks.map((p) =>
-    `<li><a href="${siteOrigin}${p.path}">${escapeHtml(p.label)}</a></li>`).join('\n');
+    `<li><a href="${escapeHtml(`${siteOrigin}${p.path}`)}">${escapeHtml(p.label)}</a></li>`).join('\n');
+
+  const lang = topic.language || 'ar';
+  const dir = String(lang).startsWith('ar') ? 'rtl' : 'ltr';
 
   return [
-    `<article lang="ar" dir="rtl">`,
+    `<article lang="${escapeHtml(lang)}" dir="${dir}">`,
     `<h1>${escapeHtml(topic.title)}: إحصائيات موثقة بالمصادر</h1>`,
     `<p>تجمع هذه الصفحة إحصائيات منشورة من جهاتها الأصلية حول ${escapeHtml(topic.title)}، `
       + `مع ربط كل رقم بمصدره وسياق قياسه. ${escapeHtml(brandName)} ليست الجهة التي أجرت هذه الدراسات؛ `
@@ -52,14 +98,20 @@ function renderArticle({ topic, statistics, sourcesById, productLinks, siteOrigi
     `<table><thead><tr><th>المؤشر</th><th>القيمة</th><th>النطاق الجغرافي</th>`
       + `<th>سنة النشر</th><th>حجم العينة</th><th>المصدر الأصلي</th></tr></thead>`
       + `<tbody>${rows}</tbody></table>`,
-    methodology ? `<h2>المنهجية والقيود</h2><ul>${methodology}</ul>`
-      + `<p>تختلف تعريفات المؤشرات ومجتمعات الدراسة بين المصادر؛ لا تُقارن الأرقام مباشرة دون قراءة منهجية كل دراسة.</p>` : '',
+    methodology
+      ? `<h2>المنهجية والقيود</h2><ul>${methodology}</ul>`
+        + `<p>تختلف تعريفات المؤشرات ومجتمعات الدراسة بين المصادر؛ لا تُقارن الأرقام مباشرة دون قراءة منهجية كل دراسة.</p>`
+      : '',
     productHtml ? `<h2>روابط ذات علاقة</h2><ul>${productHtml}</ul>` : '',
     `</article>`,
   ].filter(Boolean).join('\n');
 }
 
-export function createArticleService({ repos, config }) {
+export function createArticleService({
+  repos, config, now = () => new Date(), audit = null,
+}) {
+  const logAudit = audit || (async () => {});
+
   async function approvedStatistics(topicId) {
     return (await repos.statistics.byTopic(topicId))
       .filter((s) => s.verification_status === 'APPROVED_FOR_PUBLICATION');
@@ -84,11 +136,20 @@ export function createArticleService({ repos, config }) {
     if (existing) {
       // Refresh path: new version, same slug + canonical (spec §11).
       await repos.articles.addRevision(existing, 'regenerated from approved statistics', actor);
+      const invalidations = await invalidateActiveApprovals(repos.store, existing.id, {
+        reason: 'legacy article regeneration changed content; prior approval invalidated',
+        actor, now,
+      });
+      if (invalidations.length) {
+        await logAudit('article', existing.id, 'editorial_approval_invalidated', actor, 'ok', {
+          approval_ids: invalidations.map((r) => r.approval_id),
+        });
+      }
       article = await repos.articles.update(existing.id, {
         content_html: content,
         article_version: existing.article_version + 1,
         publication_status: existing.publication_status === 'published' ? 'in_review' : existing.publication_status,
-        last_reviewed_at: new Date().toISOString(),
+        last_reviewed_at: now().toISOString(),
       });
       await repos.articles.unlinkAll(article.id);
     } else {
@@ -112,26 +173,95 @@ export function createArticleService({ repos, config }) {
     return article;
   }
 
-  async function publishArticle(articleId, { actor }) {
+  async function publishArticle(articleId, { actor, role = null } = {}) {
+    // Service-layer reviewer RBAC: routes also check, but the gate must hold
+    // for every caller.
+    await assertActorPermission(repos.store, {
+      actor, role, permission: 'article:approve_publication',
+    });
     const article = await repos.articles.byId(articleId);
     if (!article) throw err.notFound('article');
+
     // Re-check at publish time: every cited statistic must still be approved.
     const links = await repos.articles.statisticsOf(articleId);
     if (!links.length) throw err.conflict('article cites no statistics');
+    const linkedIds = new Set(links.map((l) => l.statistic_id));
     for (const link of links) {
       const s = await repos.statistics.byId(link.statistic_id);
       if (!s || s.verification_status !== 'APPROVED_FOR_PUBLICATION') {
         throw err.conflict(`statistic ${link.statistic_id} is not approved; publish refused`);
       }
     }
-    const now = new Date();
+
+    // Claim map gate: legacy articles have no claim map and cannot publish.
+    const claims = await repos.store.select('research_article_claims', {
+      where: [['article_id', 'eq', articleId], ['article_version', 'eq', article.article_version]],
+      orderBy: [['claim_key', 'asc']],
+    });
+    if (!claims.length) {
+      throw err.conflict('article has no claim map; editorial approval required; publish refused');
+    }
+    for (const claim of claims) {
+      if (claim.mandatory && claim.verification_status !== 'APPROVED') {
+        throw err.conflict(`claim ${claim.claim_key} is ${claim.verification_status}, not APPROVED; publish refused`);
+      }
+      if (claim.claim_type === 'quantitative') {
+        if (!claim.statistic_id || !linkedIds.has(claim.statistic_id)) {
+          throw err.conflict(`claim ${claim.claim_key} references a statistic not linked to the article; publish refused`);
+        }
+      }
+    }
+
+    const hashes = computeArticleHashes(article, claims);
+    const runs = await repos.store.select('research_editorial_validation_runs', {
+      where: [['article_id', 'eq', articleId], ['article_version', 'eq', article.article_version]],
+    });
+    const passing = runs.filter((run) => run.decision === 'pass' && sameHashes(run, hashes));
+    if (!passing.length) {
+      throw err.conflict('editorial validation has not passed for the current content snapshot; publish refused');
+    }
+    verifyReportIntegrity(passing.at(-1));
+
+    const approvals = await repos.store.select('research_article_approvals', {
+      where: [
+        ['article_id', 'eq', articleId],
+        ['article_version', 'eq', article.article_version],
+        ['snapshot_sha256', 'eq', hashes.snapshot_sha256],
+        ['decision', 'eq', 'APPROVED'],
+      ],
+      orderBy: [['created_at', 'desc']],
+    });
+    let activeApproval = null;
+    for (const approval of approvals) {
+      const invalidated = await repos.store.select('research_article_approval_invalidations', {
+        where: [['approval_id', 'eq', approval.id]], limit: 1,
+      });
+      if (invalidated.length) continue;
+      if (!approval.validation_run_id) continue;
+      const boundRun = await repos.store.get('research_editorial_validation_runs', approval.validation_run_id);
+      if (!boundRun || boundRun.decision !== 'pass' || !sameHashes(boundRun, hashes)) continue;
+      if (boundRun.report_hash !== approval.validation_report_hash) continue;
+      verifyReportIntegrity(boundRun);
+      activeApproval = approval;
+      break;
+    }
+    if (!activeApproval) {
+      throw err.conflict('no active editorial approval for this article version and content snapshot; publish refused');
+    }
+
+    const timestamp = now();
     const published = await repos.articles.update(articleId, {
       publication_status: 'published',
-      published_at: article.published_at || now.toISOString(),
-      last_reviewed_at: now.toISOString(),
-      next_review_at: new Date(now.getTime() + 30 * 24 * 3600 * 1000).toISOString(),
+      published_at: article.published_at || timestamp.toISOString(),
+      last_reviewed_at: timestamp.toISOString(),
+      next_review_at: new Date(timestamp.getTime() + 30 * 24 * 3600 * 1000).toISOString(),
     });
-    await repos.log('article', articleId, 'publish', actor, 'ok', { canonical: published.canonical_url });
+    await repos.log('article', articleId, 'publish', actor, 'ok', {
+      canonical: published.canonical_url,
+      article_version: published.article_version,
+      approval_id: activeApproval.id,
+      snapshot_sha256: hashes.snapshot_sha256,
+    });
     return published;
   }
 

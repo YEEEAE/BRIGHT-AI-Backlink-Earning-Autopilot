@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { testEngine, seedTopicAndSource, approvedStatistic, SOURCE_TEXT } from './helpers.mjs';
+import { testEngine, seedTopicAndSource, approvedStatistic, governedArticle, governedDraft, approveGovernedArticle, SOURCE_TEXT } from './helpers.mjs';
 import { detectCandidates } from '../src/research/discovery.mjs';
 import { assessReliability } from '../src/research/reliability.mjs';
 
@@ -42,7 +42,8 @@ test('full pipeline: ingest -> context -> verify -> approve -> article -> publis
   assert.equal(statistic.approved_by, 'operator-1');
   assert.ok((await engine.repos.evidence.byStatistic(statistic.id)).length >= 3);
 
-  const article = await engine.articles.generateArticle(topic.id, { actor: 'operator-1' });
+  const draft = await governedDraft(engine, topic.id);
+  const article = draft.article;
   assert.equal(article.publication_status, 'draft');
   assert.match(article.content_html, /42 %/);
   assert.match(article.content_html, /example\.gov\.sa\/report/); // citation to original source
@@ -51,7 +52,8 @@ test('full pipeline: ingest -> context -> verify -> approve -> article -> publis
   assert.ok(article.seo.json_ld.some((x) => x['@type'] === 'Dataset'));
   assert.ok(article.seo.json_ld.some((x) => x['@type'] === 'BreadcrumbList'));
 
-  const published = await engine.articles.publishArticle(article.id, { actor: 'operator-1' });
+  await approveGovernedArticle(engine, article.id);
+  const published = await engine.articles.publishArticle(article.id, { actor: 'reviewer-1' });
   assert.equal(published.publication_status, 'published');
   assert.ok(published.next_review_at > published.published_at);
 });
@@ -92,9 +94,8 @@ test('reliability explains factors, no numeric score', async () => {
 test('article regeneration keeps canonical, bumps version, keeps revision', async () => {
   const engine = await testEngine();
   const { topic } = await approvedStatistic(engine);
-  const first = await engine.articles.generateArticle(topic.id, { actor: 'op' });
-  await engine.articles.publishArticle(first.id, { actor: 'op' });
-  const second = await engine.articles.generateArticle(topic.id, { actor: 'op' });
+  const { article: first, brief } = await governedArticle(engine, topic.id);
+  const second = (await engine.generation.generateFromBrief(brief.id, { actor: 'operator-1' })).article;
   assert.equal(second.canonical_url, first.canonical_url);
   assert.equal(second.article_version, 2);
   assert.equal(second.publication_status, 'in_review'); // refresh never auto-publishes
@@ -107,8 +108,7 @@ test('monthly refresh flags stale when value disappears, preserves revision', as
     fetchImpl: async () => new Response(body, { status: 200, headers: { 'content-type': 'text/html' } }),
   });
   const { topic, source, statistic } = await approvedStatistic(engine);
-  const article = await engine.articles.generateArticle(topic.id, { actor: 'op' });
-  await engine.articles.publishArticle(article.id, { actor: 'op' });
+  const { article } = await governedArticle(engine, topic.id);
 
   body = '<p>TEST FIXTURE updated page without the old figure.</p>';
   const result = await engine.refresh.revalidateSource(source.id, { actor: 'refresh' });
